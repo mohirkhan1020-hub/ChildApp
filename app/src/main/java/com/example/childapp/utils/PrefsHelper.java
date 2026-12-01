@@ -17,11 +17,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * SharedPreferences ম্যানেজার:
- * - পূর্বের সমস্ত ব্লকিং, লিমিট, পিন বাইপাস, স্টাডি বোনাস অক্ষুণ্ণ রাখা হয়েছে
- * - [NEW] রিলস/শর্টস কোটা, অপরিচিত নম্বর কল ব্লকার, কন্টাক্ট ওয়াচডগ ও ইনস্টল এপ্রুভাল সাপোর্ট
- */
 public class PrefsHelper {
 
     private static final String PREF_NAME = "child_guard_prefs";
@@ -40,7 +35,6 @@ public class PrefsHelper {
     private static final String KEY_LAST_SYNC_TIME = "last_sync_time";
     private static final String PREFIX_BYPASS = "bypass_expiry_";
 
-    // Pro Feature Keys
     private static final String KEY_PER_APP_LIMITS = "per_app_limits_json";
     private static final String KEY_MULTI_SCHEDULES = "multi_schedules_json";
     private static final String KEY_STUDY_APPS = "study_apps_set";
@@ -51,14 +45,14 @@ public class PrefsHelper {
     private static final String KEY_BONUS_DATE = "bonus_date";
     private static final String KEY_WRONG_PIN_COUNT = "wrong_pin_count";
 
-    // Web Safety Keys
     private static final String KEY_BLOCK_ADULT_SITES = "block_adult_sites";
     private static final String KEY_BLOCKED_DOMAINS = "blocked_domains_set";
 
-    // [NEW] 7 New Features Configuration Keys
     private static final String KEY_BLOCK_UNKNOWN_CALLS = "block_unknown_calls";
     private static final String KEY_REELS_QUOTA_MIN = "reels_quota_min";
     private static final String KEY_TODAY_REELS_MIN = "today_reels_min";
+    private static final String KEY_REELS_DATE = "reels_used_date";
+    private static final String KEY_REELS_SECONDS = "reels_used_seconds";
     private static final String KEY_PENDING_APPROVAL_APPS = "pending_approval_apps_set";
 
     private final SharedPreferences prefs;
@@ -123,8 +117,6 @@ public class PrefsHelper {
 
     public long getLastSyncTime() { return prefs.getLong(KEY_LAST_SYNC_TIME, 0L); }
     public void setLastSyncTime(long timeMs) { prefs.edit().putLong(KEY_LAST_SYNC_TIME, timeMs).apply(); }
-
-    // ==================== PRO PER-APP & SCHEDULE HELPERS ====================
 
     public void setPerAppLimits(@NonNull Map<String, Integer> limits) {
         JSONObject obj = new JSONObject();
@@ -214,12 +206,9 @@ public class PrefsHelper {
         prefs.edit().putInt(KEY_WRONG_PIN_COUNT, 0).apply();
     }
 
-    // ==================== WEB SAFETY HELPERS ====================
-
     public boolean isBlockAdultSitesEnabled() {
         return prefs.getBoolean(KEY_BLOCK_ADULT_SITES, true);
     }
-
     public void setBlockAdultSitesEnabled(boolean enabled) {
         prefs.edit().putBoolean(KEY_BLOCK_ADULT_SITES, enabled).apply();
     }
@@ -229,14 +218,10 @@ public class PrefsHelper {
         Set<String> set = prefs.getStringSet(KEY_BLOCKED_DOMAINS, null);
         return set != null ? new HashSet<>(set) : new HashSet<>();
     }
-
     public void setBlockedDomains(@NonNull Set<String> domains) {
         prefs.edit().putStringSet(KEY_BLOCKED_DOMAINS, new HashSet<>(domains)).apply();
     }
 
-    // ==================== [NEW 7 FEATURES HELPERS] ====================
-
-    // ১. অপরিচিত নম্বর কল ব্লকার
     public boolean isBlockUnknownCallsEnabled() {
         return prefs.getBoolean(KEY_BLOCK_UNKNOWN_CALLS, false);
     }
@@ -244,9 +229,8 @@ public class PrefsHelper {
         prefs.edit().putBoolean(KEY_BLOCK_UNKNOWN_CALLS, enabled).apply();
     }
 
-    // ২. রিলস ও শর্টস কোটা (মিনিটে)
     public int getReelsQuotaMin() {
-        return prefs.getInt(KEY_REELS_QUOTA_MIN, 20); // ডিফল্ট ২০ মিনিট
+        return prefs.getInt(KEY_REELS_QUOTA_MIN, 0); // ডিফল্ট 0 (প্যারেন্ট কোটা না দিলে Shorts ব্লক)
     }
     public void setReelsQuotaMin(int minutes) {
         prefs.edit().putInt(KEY_REELS_QUOTA_MIN, minutes).apply();
@@ -259,7 +243,23 @@ public class PrefsHelper {
         prefs.edit().putLong(KEY_TODAY_REELS_MIN, minutes).apply();
     }
 
-    // ৩. নতুন অ্যাপ এপ্রুভাল তালিকা (প্যারেন্ট অনুমতি দেওয়ার আগ পর্যন্ত ব্লক থাকবে)
+    public long getTodayReelsSeconds(String todayDate) {
+        if (!todayDate.equals(prefs.getString(KEY_REELS_DATE, ""))) {
+            return 0L;
+        }
+        return prefs.getLong(KEY_REELS_SECONDS, 0L);
+    }
+
+    public void addTodayReelsSeconds(String todayDate, long addSec) {
+        long current = getTodayReelsSeconds(todayDate);
+        long updated = current + addSec;
+        prefs.edit()
+                .putString(KEY_REELS_DATE, todayDate)
+                .putLong(KEY_REELS_SECONDS, updated)
+                .putLong(KEY_TODAY_REELS_MIN, updated / 60L)
+                .apply();
+    }
+
     @NonNull
     public Set<String> getPendingApprovalApps() {
         Set<String> set = prefs.getStringSet(KEY_PENDING_APPROVAL_APPS, null);
