@@ -15,7 +15,9 @@ import com.google.firebase.database.FirebaseDatabase;
 import com.google.firebase.database.ServerValue;
 import com.google.firebase.database.ValueEventListener;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -42,9 +44,6 @@ public class FirebaseHelper {
         rootRef = FirebaseDatabase.getInstance().getReference();
     }
 
-    /**
-     * শিশুর ইনপুট ছাড়াই Firebase Anonymous Auth সাইন-ইন নিশ্চিত করা
-     */
     public void ensureSignedIn(@Nullable AuthCallback callback) {
         if (auth.getCurrentUser() != null) {
             if (callback != null) callback.onComplete(true);
@@ -52,7 +51,6 @@ public class FirebaseHelper {
         }
         auth.signInAnonymously()
                 .addOnSuccessListener(result -> {
-                    Log.d(TAG, "Anonymous sign-in success");
                     if (callback != null) callback.onComplete(true);
                 })
                 .addOnFailureListener(e -> {
@@ -61,9 +59,6 @@ public class FirebaseHelper {
                 });
     }
 
-    /**
-     * ৬-ডিজিট লিংক কোড linkCodes/{code} এ ভেরিফাই করে deviceId সেভ ও ডিভাইস রেজিস্টার করা
-     */
     public void verifyAndLinkCode(@NonNull String code, @NonNull String deviceName, @NonNull LinkCallback callback) {
         DatabaseReference codeRef = rootRef.child("linkCodes").child(code);
         codeRef.addListenerForSingleValueEvent(new ValueEventListener() {
@@ -74,7 +69,6 @@ public class FirebaseHelper {
                     return;
                 }
 
-                // linkCodes/{code} থেকে deviceId পড়া বা তৈরি করা
                 String deviceId = null;
                 if (snapshot.child("deviceId").exists()) {
                     deviceId = snapshot.child("deviceId").getValue(String.class);
@@ -95,15 +89,13 @@ public class FirebaseHelper {
 
                 rootRef.child("devices").child(finalDeviceId).updateChildren(deviceMeta)
                         .addOnSuccessListener(unused -> {
-                            // কোড ব্যবহার হয়েছে বলে মার্ক করা
                             Map<String, Object> codeUpdate = new HashMap<>();
                             codeUpdate.put("used", true);
                             codeUpdate.put("deviceId", finalDeviceId);
                             codeRef.updateChildren(codeUpdate);
-
                             callback.onSuccess(finalDeviceId);
                         })
-                        .addOnFailureListener(e -> callback.onFailure("Failed to save device: " + e.getMessage()));
+                        .addOnFailureListener(e -> callback.onFailure("Failed: " + e.getMessage()));
             }
 
             @Override
@@ -137,9 +129,6 @@ public class FirebaseHelper {
 
     // ==================== WRITE OPERATIONS ====================
 
-    /**
-     * ইনস্টল করা সব অ্যাপ Firebase-এ আপলোড: devices/{deviceId}/apps/{packageName} -> "App Name"
-     */
     public void uploadInstalledApps(@NonNull String deviceId, @NonNull Map<String, String> apps) {
         Map<String, Object> sanitizedMap = new HashMap<>();
         for (Map.Entry<String, String> entry : apps.entrySet()) {
@@ -148,18 +137,12 @@ public class FirebaseHelper {
         rootRef.child("devices").child(deviceId).child("apps").setValue(sanitizedMap);
     }
 
-    /**
-     * নতুন অ্যাপ ইনস্টল হলে সিঙ্গেল অ্যাপ আপডেট করা
-     */
     public void uploadSingleApp(@NonNull String deviceId, @NonNull String packageName, @NonNull String appName) {
         rootRef.child("devices").child(deviceId).child("apps")
                 .child(sanitizePackageKey(packageName))
                 .setValue(appName);
     }
 
-    /**
-     * প্রতিদিনের ব্যবহারের রিপোর্ট আপলোড: devices/{deviceId}/usage/{date}/{packageName} -> minutes
-     */
     public void uploadUsageReport(@NonNull String deviceId, @NonNull String date, @NonNull Map<String, Long> usageMap) {
         Map<String, Object> sanitizedMap = new HashMap<>();
         for (Map.Entry<String, Long> entry : usageMap.entrySet()) {
@@ -168,16 +151,10 @@ public class FirebaseHelper {
         rootRef.child("devices").child(deviceId).child("usage").child(date).setValue(sanitizedMap);
     }
 
-    /**
-     * devices/{deviceId}/lastSeen -> timestamp আপডেট
-     */
     public void updateLastSeen(@NonNull String deviceId) {
         rootRef.child("devices").child(deviceId).child("lastSeen").setValue(ServerValue.TIMESTAMP);
     }
 
-    /**
-     * প্যারেন্টের জন্য অ্যালার্ট পাঠানো: devices/{deviceId}/alerts/{alertId} -> {type, message, time}
-     */
     public void sendAlert(@NonNull String deviceId, @NonNull String type, @NonNull String message) {
         if (TextUtils.isEmpty(deviceId)) return;
         DatabaseReference alertRef = rootRef.child("devices").child(deviceId).child("alerts").push();
@@ -188,9 +165,83 @@ public class FirebaseHelper {
         alertRef.setValue(alertData);
     }
 
+    // ==================== PHASE 1 PRO FEATURES ====================
+
     /**
-     * Firebase key-তে '.' অনুমোদিত নয়, তাই '_' দিয়ে প্রতিস্থাপন করা হয়
+     * শিশু ব্লক স্ক্রিন থেকে +১৫ মিনিট আনলক অনুরোধ পাঠালে requests/{deviceId} এ সেভ করা
      */
+    public void sendTimeRequest(@NonNull String deviceId, @NonNull String packageName,
+                                @NonNull String appName, @NonNull String reason) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference reqRef = rootRef.child("requests").child(deviceId).push();
+        Map<String, Object> data = new HashMap<>();
+        data.put("packageName", packageName);
+        data.put("appName", appName);
+        data.put("reason", reason);
+        data.put("minutes", 15);
+        data.put("status", "PENDING");
+        data.put("time", ServerValue.TIMESTAMP);
+        reqRef.setValue(data);
+
+        sendAlert(deviceId, "TIME_REQUEST",
+                "শিশু " + (TextUtils.isEmpty(appName) ? "ফোন" : appName) + "-এর জন্য +১৫ মিনিট সময় চেয়েছে।");
+    }
+
+    public void listenToTimeRequests(@NonNull String deviceId, @NonNull ValueEventListener listener) {
+        rootRef.child("requests").child(deviceId).addValueEventListener(listener);
+    }
+
+    public void removeTimeRequestsListener(@NonNull String deviceId, @NonNull ValueEventListener listener) {
+        rootRef.child("requests").child(deviceId).removeEventListener(listener);
+    }
+
+    public void markRequestConsumed(@NonNull String deviceId, @NonNull String requestId) {
+        rootRef.child("requests").child(deviceId).child(requestId).child("status").setValue("CONSUMED");
+    }
+
+    /**
+     * নতুন অ্যাপ অটো-লক চালু থাকলে Firebase-এর blockedApps তালিকায় নতুন অ্যাপ যোগ করা
+     */
+    public void autoAddBlockedApp(@NonNull String deviceId, @NonNull String packageName) {
+        DatabaseReference blockedRef = rootRef.child("settings").child(deviceId).child("blockedApps");
+        blockedRef.addListenerForSingleValueEvent(new ValueEventListener() {
+            @Override
+            public void onDataChange(@NonNull DataSnapshot snapshot) {
+                List<String> list = new ArrayList<>();
+                for (DataSnapshot c : snapshot.getChildren()) {
+                    Object v = c.getValue();
+                    if (v instanceof String) {
+                        list.add((String) v);
+                    } else if (v instanceof Boolean && Boolean.TRUE.equals(v) && c.getKey() != null) {
+                        list.add(unsanitizePackageKey(c.getKey()));
+                    }
+                }
+                if (!list.contains(packageName)) {
+                    list.add(packageName);
+                    blockedRef.setValue(list);
+                }
+            }
+
+            @Override
+            public void onCancelled(@NonNull DatabaseError error) {}
+        });
+    }
+
+    /**
+     * Tamper & Security Audit Log সংরক্ষণ ও প্যারেন্টকে অ্যালার্ট পাঠানো
+     */
+    public void logTamperAudit(@NonNull String deviceId, @NonNull String eventType, @NonNull String details) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference logRef = rootRef.child("devices").child(deviceId).child("auditLog").push();
+        Map<String, Object> entry = new HashMap<>();
+        entry.put("type", eventType);
+        entry.put("details", details);
+        entry.put("time", ServerValue.TIMESTAMP);
+        logRef.setValue(entry);
+
+        sendAlert(deviceId, eventType, details);
+    }
+
     public static String sanitizePackageKey(@NonNull String packageName) {
         return packageName.replace(".", "_")
                 .replace("#", "_")
@@ -200,13 +251,9 @@ public class FirebaseHelper {
     }
 
     public static String unsanitizePackageKey(@NonNull String key) {
-        if (key.contains("_dot_")) {
-            return key.replace("_dot_", ".");
-        } else if (key.contains(",")) {
-            return key.replace(",", ".");
-        } else if (!key.contains(".")) {
-            return key.replace("_", ".");
-        }
+        if (key.contains("_dot_")) return key.replace("_dot_", ".");
+        if (key.contains(",")) return key.replace(",", ".");
+        if (!key.contains(".")) return key.replace("_", ".");
         return key;
     }
 }
