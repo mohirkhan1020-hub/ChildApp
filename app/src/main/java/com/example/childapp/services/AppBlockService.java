@@ -3,15 +3,22 @@ package com.example.childapp.services;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.animation.ObjectAnimator;
+import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.PixelFormat;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.ContactsContract;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
@@ -31,12 +38,17 @@ import androidx.annotation.NonNull;
 
 import com.example.childapp.R;
 import com.example.childapp.activities.BlockScreenActivity;
+import com.example.childapp.models.Command;
+import com.example.childapp.receivers.MyDeviceAdminReceiver;
 import com.example.childapp.utils.AppInfoHelper;
+import com.example.childapp.utils.ContactObserver;
 import com.example.childapp.utils.FirebaseHelper;
+import com.example.childapp.utils.LocationTelemetryHelper;
 import com.example.childapp.utils.PrefsHelper;
 import com.google.android.material.button.MaterialButton;
 import com.google.firebase.database.DataSnapshot;
 import com.google.firebase.database.DatabaseError;
+import com.google.firebase.database.FirebaseDatabase;
 import com.google.firebase.database.ValueEventListener;
 
 import java.text.ParseException;
@@ -69,13 +81,31 @@ public class AppBlockService extends AccessibilityService {
 
     private static final long BLOCK_COOLDOWN_MS = 1000L;
     private static final long USAGE_CHECK_INTERVAL_MS = 30_000L;
+    private static final long HEARTBEAT_INTERVAL_MS = 2 * 60 * 1000L;
 
     private PrefsHelper prefsHelper;
     private FirebaseHelper firebaseHelper;
+    private WindowManager windowManager;
+
     private ValueEventListener settingsListener;
     private ValueEventListener requestListener;
     private ValueEventListener approvalsListener;
-    private WindowManager windowManager;
+    private ValueEventListener lockListener;
+    private ValueEventListener sirenListener;
+    private ValueEventListener safeZoneListener;
+
+    // Background Telemetry, Siren, Lock & ContactObserver (No Notification)
+    private DevicePolicyManager devicePolicyManager;
+    private ComponentName adminComponent;
+    private ContactObserver contactObserver;
+    private MediaPlayer sirenPlayer;
+    private boolean lowBatteryAlerted = false;
+    private double lastSavedLat = 0, lastSavedLng = 0;
+    private boolean safeZoneEnabled = false;
+    private double safeLat = 0, safeLng = 0;
+    private float safeRadius = 200f;
+    private String safeZoneName = "Safe Zone";
+    private Boolean wasInsideZone = null;
 
     private final Set<String> blockedAppsCache = new HashSet<>();
     private final Set<String> studyAppsCache = new HashSet<>();
@@ -90,11 +120,12 @@ public class AppBlockService extends AccessibilityService {
     private long lastTypedTime = 0L;
     private String lastBlockedUrl = "";
 
-    // YouTube & Reels State
+    // YouTube & Shorts/Reels State
     private String lastLoggedYtTitle = "";
+    private String lastLoggedYtSearch = "";
     private long lastYtLogTime = 0L;
-    private long reelsStartTime = 0L;
-    private long accumulatedReelsMs = 0L;
+    private long lastShortsActionTime = 0L;
+    private String currentForegroundPkg = "";
 
     private String lastBlockedPackage = "";
     private long lastBlockLaunchTime = 0L;
@@ -105,12 +136,33 @@ public class AppBlockService extends AccessibilityService {
     private View overlayView = null;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
+    // প্রতি ২ সেকেন্ডে Telemetry এবং Shorts/Reels টাইমার চেকার
+    private final Runnable heartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            syncTelemetryAndLocation();
+            mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+        }
+    };
+
+    private final Runnable reelsTickerRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (prefsHelper.isDeviceLinked() && isReelsOrShortsApp(currentForegroundPkg)) {
+                checkShortsAndReelsLive();
+            }
+            mainHandler.postDelayed(this, 2000L);
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
         prefsHelper = new PrefsHelper(this);
         firebaseHelper = new FirebaseHelper(this);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        devicePolicyManager = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
+        adminComponent = MyDeviceAdminReceiver.getComponentName(this);
         initEssentialWhitelist();
     }
 
@@ -123,22 +175,44 @@ public class AppBlockService extends AccessibilityService {
                     | AccessibilityEvent.TYPE_WINDOWS_CHANGED
                     | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                     | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
-                    | AccessibilityEvent.TYPE_VIEW_CLICKED;
+                    | AccessibilityEvent.TYPE_VIEW_CLICKED
+                    | AccessibilityEvent.TYPE_VIEW_SCROLLED;
             info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC;
-            info.notificationTimeout = 120;
+            info.notificationTimeout = 100;
             setServiceInfo(info);
         }
 
         prefsHelper.setServiceRunning(true);
         loadCachesFromPrefs();
 
+        // Contact Observer চালু করা (নোটিফিকেশন ছাড়াই)
+        try {
+            if (contactObserver == null) {
+                contactObserver = new ContactObserver(this, mainHandler);
+                getContentResolver().registerContentObserver(
+                        ContactsContract.Contacts.CONTENT_URI, true, contactObserver);
+            }
+        } catch (Exception ignored) {}
+
+        mainHandler.removeCallbacks(heartbeatRunnable);
+        mainHandler.postDelayed(heartbeatRunnable, 5000L);
+
+        mainHandler.removeCallbacks(reelsTickerRunnable);
+        mainHandler.postDelayed(reelsTickerRunnable, 2000L);
+
         firebaseHelper.ensureSignedIn(ok -> {
             if (ok) {
-                attachSettingsListener();
-                attachRequestListener();
-                attachAppApprovalListener();
+                attachAllListeners();
+                syncTelemetryAndLocation();
             }
         });
+    }
+
+    private void attachAllListeners() {
+        attachSettingsListener();
+        attachRequestListener();
+        attachAppApprovalListener();
+        attachCommandListeners();
     }
 
     private void loadCachesFromPrefs() {
@@ -165,6 +239,165 @@ public class AppBlockService extends AccessibilityService {
         essentialWhitelist.add("com.android.server.telecom");
         essentialWhitelist.add("com.android.phone");
         essentialWhitelist.add("com.google.android.inputmethod.latin");
+    }
+
+    private void syncTelemetryAndLocation() {
+        if (prefsHelper == null || !prefsHelper.isDeviceLinked()) return;
+        String deviceId = prefsHelper.getDeviceId();
+
+        firebaseHelper.updateLastSeen(deviceId);
+        prefsHelper.setLastSyncTime(System.currentTimeMillis());
+
+        int battery = LocationTelemetryHelper.getBatteryPercent(this);
+        boolean charging = LocationTelemetryHelper.isCharging(this);
+        String network = LocationTelemetryHelper.getNetworkType(this);
+        firebaseHelper.uploadTelemetry(deviceId, battery, charging, network);
+
+        if (battery > 0 && battery <= 15 && !charging && !lowBatteryAlerted) {
+            lowBatteryAlerted = true;
+            firebaseHelper.sendAlert(deviceId, "LOW_BATTERY",
+                    "🔋 সতর্কতা! শিশুর ফোনের চার্জ মাত্র " + battery + "% বাকি আছে।");
+        } else if (battery > 25 || charging) {
+            lowBatteryAlerted = false;
+        }
+
+        if (LocationTelemetryHelper.hasLocationPermission(this)) {
+            LocationTelemetryHelper.fetchCurrentLocation(this, (lat, lng, accuracy) -> {
+                boolean moved = lastSavedLat == 0
+                        || LocationTelemetryHelper.distanceMeters(lat, lng, lastSavedLat, lastSavedLng) >= 40f;
+                if (moved) {
+                    lastSavedLat = lat;
+                    lastSavedLng = lng;
+                }
+                firebaseHelper.uploadLocation(deviceId, lat, lng, accuracy,
+                        AppInfoHelper.getTodayDateKey(), moved);
+                checkSafeZone(deviceId, lat, lng);
+            });
+        }
+    }
+
+    private void checkSafeZone(String deviceId, double lat, double lng) {
+        if (!safeZoneEnabled || (safeLat == 0 && safeLng == 0)) return;
+        float dist = LocationTelemetryHelper.distanceMeters(lat, lng, safeLat, safeLng);
+        boolean isInside = dist <= safeRadius;
+
+        if (wasInsideZone != null && wasInsideZone != isInside) {
+            if (isInside) {
+                firebaseHelper.sendAlert(deviceId, "GEOFENCE_ENTER",
+                        "📍 শিশু '" + safeZoneName + "' এরিয়ায় প্রবেশ করেছে।");
+            } else {
+                firebaseHelper.sendAlert(deviceId, "GEOFENCE_EXIT",
+                        "🚨 সতর্কতা! শিশু '" + safeZoneName + "' সেফ জোনের বাইরে গেছে!");
+            }
+        }
+        wasInsideZone = isInside;
+    }
+
+    private void attachCommandListeners() {
+        if (!prefsHelper.isDeviceLinked()) return;
+        String deviceId = prefsHelper.getDeviceId();
+        if (TextUtils.isEmpty(deviceId)) return;
+
+        if (lockListener == null) {
+            lockListener = new ValueEventListener() {
+                @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
+                    if (!snapshot.exists()) return;
+                    boolean shouldLock = false;
+                    Object val = snapshot.getValue();
+                    if (val instanceof Boolean) shouldLock = (Boolean) val;
+                    else {
+                        Command cmd = snapshot.getValue(Command.class);
+                        if (cmd != null && cmd.isActive()) shouldLock = true;
+                    }
+                    if (shouldLock) executeRemoteLock(deviceId);
+                }
+                @Override public void onCancelled(@NonNull DatabaseError error) {}
+            };
+            firebaseHelper.listenToLockCommand(deviceId, lockListener);
+        }
+
+        if (sirenListener == null) {
+            sirenListener = new ValueEventListener() {
+                @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
+                    if (Boolean.TRUE.equals(snapshot.getValue(Boolean.class))) {
+                        playLoudSiren(deviceId);
+                    } else if (Boolean.FALSE.equals(snapshot.getValue(Boolean.class))) {
+                        stopSiren();
+                    }
+                }
+                @Override public void onCancelled(@NonNull DatabaseError error) {}
+            };
+            firebaseHelper.listenToSirenCommand(deviceId, sirenListener);
+        }
+
+        if (safeZoneListener == null) {
+            safeZoneListener = new ValueEventListener() {
+                @Override public void onDataChange(@NonNull DataSnapshot s) {
+                    safeZoneEnabled = Boolean.TRUE.equals(s.child("enabled").getValue(Boolean.class));
+                    Object latObj = s.child("lat").getValue();
+                    Object lngObj = s.child("lng").getValue();
+                    Object radObj = s.child("radiusMeters").getValue();
+                    String name = s.child("name").getValue(String.class);
+                    if (latObj instanceof Number) safeLat = ((Number) latObj).doubleValue();
+                    if (lngObj instanceof Number) safeLng = ((Number) lngObj).doubleValue();
+                    if (radObj instanceof Number) safeRadius = ((Number) radObj).floatValue();
+                    if (!TextUtils.isEmpty(name)) safeZoneName = name;
+                }
+                @Override public void onCancelled(@NonNull DatabaseError error) {}
+            };
+            firebaseHelper.listenToSafeZone(deviceId, safeZoneListener);
+        }
+    }
+
+    private void executeRemoteLock(String deviceId) {
+        if (devicePolicyManager != null && devicePolicyManager.isAdminActive(adminComponent)) {
+            try { devicePolicyManager.lockNow(); } catch (SecurityException ignored) {}
+        } else {
+            firebaseHelper.sendAlert(deviceId, "LOCK_FAILED",
+                    "Device Admin চালু না থাকায় রিমোট লক করা যায়নি।");
+        }
+        firebaseHelper.resetLockCommand(deviceId);
+    }
+
+    private void playLoudSiren(String deviceId) {
+        stopSiren();
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+                am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0);
+            }
+            Uri alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            if (alarmUri == null) alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+
+            sirenPlayer = new MediaPlayer();
+            sirenPlayer.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            sirenPlayer.setDataSource(this, alarmUri);
+            sirenPlayer.setLooping(true);
+            sirenPlayer.prepare();
+            sirenPlayer.start();
+
+            mainHandler.postDelayed(() -> {
+                stopSiren();
+                firebaseHelper.resetSirenCommand(deviceId);
+            }, 20_000L);
+        } catch (Exception e) {
+            Log.e(TAG, "Siren failed: " + e.getMessage());
+            firebaseHelper.resetSirenCommand(deviceId);
+        }
+    }
+
+    private void stopSiren() {
+        if (sirenPlayer != null) {
+            try {
+                if (sirenPlayer.isPlaying()) sirenPlayer.stop();
+                sirenPlayer.release();
+            } catch (Exception ignored) {}
+            sirenPlayer = null;
+        }
     }
 
     private void attachSettingsListener() {
@@ -229,7 +462,6 @@ public class AppBlockService extends AccessibilityService {
                     prefsHelper.setBlockedDomains(domains);
                 }
 
-                // নতুন ফিচার সেটিংস সিঙ্ক: অজানা কল ও রিলস কোটা
                 Boolean unknownCall = snapshot.child("blockUnknownCalls").getValue(Boolean.class);
                 if (unknownCall != null) prefsHelper.setBlockUnknownCallsEnabled(unknownCall);
 
@@ -299,7 +531,6 @@ public class AppBlockService extends AccessibilityService {
         firebaseHelper.listenToTimeRequests(deviceId, requestListener);
     }
 
-    // নতুন ইনস্টল করা অ্যাপ প্যারেন্ট অনুমোদন দিয়েছে কিনা তা পর্যবেক্ষণ
     private void attachAppApprovalListener() {
         if (!prefsHelper.isDeviceLinked()) return;
         String deviceId = prefsHelper.getDeviceId();
@@ -319,7 +550,7 @@ public class AppBlockService extends AccessibilityService {
             }
             @Override public void onCancelled(@NonNull DatabaseError error) {}
         };
-        com.google.firebase.database.FirebaseDatabase.getInstance()
+        FirebaseDatabase.getInstance()
                 .getReference("requests").child(deviceId).child("appApprovals")
                 .addValueEventListener(approvalsListener);
     }
@@ -343,25 +574,27 @@ public class AppBlockService extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || !prefsHelper.isDeviceLinked()) return;
 
-        if (settingsListener == null) attachSettingsListener();
-        if (requestListener == null) attachRequestListener();
-        if (approvalsListener == null) attachAppApprovalListener();
+        if (settingsListener == null) attachAllListeners();
 
         int eventType = event.getEventType();
         String packageName = extractForegroundPackage(event);
-        if (TextUtils.isEmpty(packageName) || isEssentialPackage(packageName)) {
+        if (TextUtils.isEmpty(packageName)) return;
+
+        currentForegroundPkg = packageName;
+
+        if (isEssentialPackage(packageName)) {
             return;
         }
 
-        // ১. নতুন অ্যাপ এপ্রুভাল চেক (প্যারেন্টের অনুমতি না দিলে খুলবে না)
+        // ১. নতুন অ্যাপ এপ্রুভাল চেক
         if (prefsHelper.getPendingApprovalApps().contains(packageName)) {
             blockAppNow(packageName, REASON_APP_APPROVAL_PENDING);
             return;
         }
 
-        // ২. YouTube মনিটরিং ও রিলস/শর্টস ডিটেকশন
-        if ("com.google.android.youtube".equals(packageName)) {
-            inspectYouTubeAndShorts();
+        // ২. YouTube, Instagram Reels ও FB Reels মনিটরিং এবং ব্লকিং
+        if (isReelsOrShortsApp(packageName)) {
+            checkShortsAndReelsLive();
         }
 
         // ৩. আউটগোয়িং চ্যাট ক্যাপচার
@@ -395,7 +628,7 @@ public class AppBlockService extends AccessibilityService {
             return;
         }
 
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             return;
         }
 
@@ -405,44 +638,64 @@ public class AppBlockService extends AccessibilityService {
         }
     }
 
-    // YouTube ভিডিও নাম, সার্চ ও শর্টস কোটা হ্যান্ডলার
-    private void inspectYouTubeAndShorts() {
+    private boolean isReelsOrShortsApp(String pkg) {
+        return "com.google.android.youtube".equals(pkg)
+                || "com.instagram.android".equals(pkg)
+                || "com.facebook.katana".equals(pkg);
+    }
+
+    // YouTube Shorts, Search & Video Title নিখুঁতভাবে চেক ও ব্লক করা
+    private void checkShortsAndReelsLive() {
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) return;
 
         try {
-            // রিলস / শর্টস ডিটেকশন
-            boolean isShorts = isShortsVisible(root);
-            if (isShorts) {
-                if (reelsStartTime == 0) reelsStartTime = System.currentTimeMillis();
-                accumulatedReelsMs += (System.currentTimeMillis() - reelsStartTime);
-                reelsStartTime = System.currentTimeMillis();
+            String pkg = root.getPackageName() != null ? root.getPackageName().toString() : "";
 
-                long totalMins = accumulatedReelsMs / 60_000L;
-                prefsHelper.setTodayReelsMin(totalMins);
-
-                if (totalMins >= prefsHelper.getReelsQuotaMin()) {
-                    performGlobalAction(GLOBAL_ACTION_BACK);
-                    performGlobalAction(GLOBAL_ACTION_HOME);
-                    showBlockOverlay("com.google.android.youtube", REASON_REELS_QUOTA_EXCEEDED);
-                    return;
-                }
-            } else {
-                reelsStartTime = 0;
+            // ক) YouTube ভিডিও নাম ও সার্চ লগিং
+            if ("com.google.android.youtube".equals(pkg)) {
+                logYouTubeActivity(root);
             }
 
-            // ভিডিও টাইটেল স্ক্যান
-            List<AccessibilityNodeInfo> titleNodes = root.findAccessibilityNodeInfosByViewId("com.google.android.youtube:id/video_title");
-            if (titleNodes != null && !titleNodes.isEmpty()) {
-                CharSequence text = titleNodes.get(0).getText();
-                if (text != null) {
-                    String title = text.toString().trim();
-                    long now = System.currentTimeMillis();
-                    if (!title.equals(lastLoggedYtTitle) && (now - lastYtLogTime > 5000L)) {
-                        lastLoggedYtTitle = title;
-                        lastYtLogTime = now;
-                        String today = AppInfoHelper.getTodayDateKey();
-                        firebaseHelper.uploadYoutubeLog(prefsHelper.getDeviceId(), today, title, "YouTube App", "WATCHED");
+            // খ) পিন বাইপাস থাকলে Shorts ব্লক করবে না
+            if (prefsHelper.isPinBypassActive(pkg)) {
+                return;
+            }
+
+            // গ) Shorts / Reels প্লেয়ার এই মুহূর্তে স্ক্রিনে ওপেন আছে কি না তা যাচাই
+            boolean inShortsPlayer = false;
+            if ("com.google.android.youtube".equals(pkg)) {
+                inShortsPlayer = isYouTubeShortsPlayerActive(root);
+            } else if ("com.instagram.android".equals(pkg)) {
+                inShortsPlayer = isInstagramReelsActive(root);
+            } else if ("com.facebook.katana".equals(pkg)) {
+                inShortsPlayer = isFacebookReelsActive(root);
+            }
+
+            if (inShortsPlayer) {
+                String today = AppInfoHelper.getTodayDateKey();
+                long quotaMin = prefsHelper.getReelsQuotaMin();
+                long usedSec = prefsHelper.getTodayReelsSeconds(today);
+
+                // ২ সেকেন্ড করে যোগ করা (Ticker থেকে এলে বা ইভেন্ট থেকে)
+                long now = System.currentTimeMillis();
+                if (now - lastShortsActionTime >= 1900L) {
+                    prefsHelper.addTodayReelsSeconds(today, 2L);
+                    usedSec += 2L;
+                }
+
+                // কোটা ০ মিনিট হলে বা নির্ধারিত সময় শেষ হলে সাথে সাথে ব্লক!
+                if (quotaMin <= 0 || usedSec >= (quotaMin * 60L)) {
+                    if (now - lastShortsActionTime > 1200L) {
+                        lastShortsActionTime = now;
+                        // ব্যাক বাটনে চাপ দিয়ে Shorts প্লেয়ার থেকে বের করে সাধারণ YouTube-এ পাঠানো
+                        performGlobalAction(GLOBAL_ACTION_BACK);
+                        mainHandler.post(() -> {
+                            Toast.makeText(AppBlockService.this,
+                                    "রিলস/শর্টস ভিডিও দেখা নিষিদ্ধ! সাধারণ ভিডিও দেখা যাবে।",
+                                    Toast.LENGTH_SHORT).show();
+                            showBlockOverlay(pkg, REASON_REELS_QUOTA_EXCEEDED);
+                        });
                     }
                 }
             }
@@ -451,14 +704,130 @@ public class AppBlockService extends AccessibilityService {
         }
     }
 
-    private boolean isShortsVisible(AccessibilityNodeInfo node) {
-        if (node == null) return false;
+    private void logYouTubeActivity(AccessibilityNodeInfo root) {
+        long now = System.currentTimeMillis();
+        // ১. ভিডিও টাইটেল চেক
+        List<AccessibilityNodeInfo> titleNodes = root.findAccessibilityNodeInfosByViewId("com.google.android.youtube:id/video_title");
+        if (titleNodes != null && !titleNodes.isEmpty()) {
+            CharSequence text = titleNodes.get(0).getText();
+            if (text != null) {
+                String title = text.toString().trim();
+                if (!TextUtils.isEmpty(title) && !title.equals(lastLoggedYtTitle) && (now - lastYtLogTime > 5000L)) {
+                    lastLoggedYtTitle = title;
+                    lastYtLogTime = now;
+                    firebaseHelper.uploadYoutubeLog(prefsHelper.getDeviceId(), AppInfoHelper.getTodayDateKey(), title, "YouTube Video", "WATCHED");
+                }
+            }
+            for (AccessibilityNodeInfo n : titleNodes) n.recycle();
+        }
+
+        // ২. ইউটিউব সার্চ বক্স চেক
+        List<AccessibilityNodeInfo> searchNodes = root.findAccessibilityNodeInfosByViewId("com.google.android.youtube:id/search_edit_text");
+        if (searchNodes != null && !searchNodes.isEmpty()) {
+            CharSequence sText = searchNodes.get(0).getText();
+            if (sText != null) {
+                String query = sText.toString().trim();
+                if (!TextUtils.isEmpty(query) && query.length() > 2 && !query.equals(lastLoggedYtSearch)) {
+                    lastLoggedYtSearch = query;
+                    firebaseHelper.uploadYoutubeLog(prefsHelper.getDeviceId(), AppInfoHelper.getTodayDateKey(), "Searched: " + query, query, "SEARCHED");
+                }
+            }
+            for (AccessibilityNodeInfo n : searchNodes) n.recycle();
+        }
+    }
+
+    private boolean isYouTubeShortsPlayerActive(AccessibilityNodeInfo root) {
+        // ১. পরিচিত YouTube Shorts Player View IDs
+        String[] shortsPlayerIds = {
+                "com.google.android.youtube:id/reel_watch_player",
+                "com.google.android.youtube:id/reel_player_page_container",
+                "com.google.android.youtube:id/reel_recycler",
+                "com.google.android.youtube:id/reel_dyn_like",
+                "com.google.android.youtube:id/reel_dyn_comment",
+                "com.google.android.youtube:id/reel_dyn_share",
+                "com.google.android.youtube:id/reel_progress_bar",
+                "com.google.android.youtube:id/reel_main_container",
+                "com.google.android.youtube:id/shorts_player_view_container"
+        };
+        for (String id : shortsPlayerIds) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            if (nodes != null && !nodes.isEmpty()) {
+                for (AccessibilityNodeInfo n : nodes) n.recycle();
+                return true;
+            }
+        }
+
+        // ২. নতুন ভার্সনের Litho UI-তে "Shorts" ট্যাব Selected আছে কিনা বা "Remix" বাটন আছে কিনা
+        return scanShortsIndicators(root, new int[]{0});
+    }
+
+    private boolean scanShortsIndicators(AccessibilityNodeInfo node, int[] visited) {
+        if (node == null || visited[0] > 60) return false;
+        visited[0]++;
+
+        String viewId = node.getViewIdResourceName();
+        if (viewId != null && (viewId.contains("reel_watch") || viewId.contains("reel_player") || viewId.contains("reel_recycler"))) {
+            return true;
+        }
+
+        CharSequence text = node.getText();
         CharSequence desc = node.getContentDescription();
-        if (desc != null && desc.toString().toLowerCase().contains("shorts")) return true;
+
+        // যদি নিচের "Shorts" ট্যাবটি সিলেক্টেড থাকে (Home স্ক্রিনে থাকলে এটি false থাকে)
+        if (node.isSelected() && ((text != null && "shorts".equalsIgnoreCase(text.toString().trim()))
+                || (desc != null && "shorts".equalsIgnoreCase(desc.toString().trim())))) {
+            return true;
+        }
+
+        // Shorts প্লেয়ারের ভেতরের নির্দিষ্ট বাটন টেক্সট/ডেসক্রিপশন
+        if (desc != null) {
+            String d = desc.toString().toLowerCase(Locale.US);
+            if (d.contains("remix this short") || d.equals("remix") || d.contains("comment on this short")) {
+                return true;
+            }
+        }
+
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                boolean found = isShortsVisible(child);
+                boolean found = scanShortsIndicators(child, visited);
+                child.recycle();
+                if (found) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isInstagramReelsActive(AccessibilityNodeInfo root) {
+        String[] instaIds = {
+                "com.instagram.android:id/clips_viewer_view_pager",
+                "com.instagram.android:id/clips_video_container"
+        };
+        for (String id : instaIds) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            if (nodes != null && !nodes.isEmpty()) {
+                for (AccessibilityNodeInfo n : nodes) n.recycle();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isFacebookReelsActive(AccessibilityNodeInfo root) {
+        return scanFacebookReels(root, new int[]{0});
+    }
+
+    private boolean scanFacebookReels(AccessibilityNodeInfo node, int[] visited) {
+        if (node == null || visited[0] > 45) return false;
+        visited[0]++;
+        CharSequence desc = node.getContentDescription();
+        if (desc != null && desc.toString().toLowerCase(Locale.US).contains("reels player")) {
+            return true;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                boolean found = scanFacebookReels(child, visited);
                 child.recycle();
                 if (found) return true;
             }
@@ -786,8 +1155,8 @@ public class AppBlockService extends AccessibilityService {
                 tvSubtitle.setText("প্যারেন্ট এই অ্যাপটি অনুমোদন দিলে তবেই ব্যবহার করা যাবে।");
                 btnRequestTime.setVisibility(View.GONE);
             } else if (REASON_REELS_QUOTA_EXCEEDED.equals(reason)) {
-                tvTitle.setText("রিলস/শর্টস কোটা শেষ 🎬");
-                tvSubtitle.setText("আজকের শর্ট ভিডিও দেখার সময় শেষ। সাধারণ ভিডিও দেখা যাবে।");
+                tvTitle.setText("রিলস/শর্টস ভিডিও নিষিদ্ধ 🎬");
+                tvSubtitle.setText("শর্ট ভিডিও দেখার লিমিট শেষ (বা বন্ধ আছে)। Back চেপে সাধারণ ভিডিও দেখুন।");
                 btnRequestTime.setVisibility(View.GONE);
             } else if (REASON_WEB_BLOCKED.equals(reason)) {
                 tvTitle.setText("ওয়েবসাইট ব্লক করা হয়েছে 🛡️");
@@ -861,6 +1230,16 @@ public class AppBlockService extends AccessibilityService {
                 }
             });
 
+            overlayView.setFocusableInTouchMode(true);
+            overlayView.requestFocus();
+            overlayView.setOnKeyListener((v, keyCode, event) -> {
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                    removeBlockOverlay();
+                    return true;
+                }
+                return false;
+            });
+
             int layoutType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1
                     ? WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
                     : WindowManager.LayoutParams.TYPE_PHONE;
@@ -899,8 +1278,35 @@ public class AppBlockService extends AccessibilityService {
     }
 
     @Override
+    public boolean onUnbind(Intent intent) {
+        cleanupOnStop();
+        return super.onUnbind(intent);
+    }
+
+    @Override
     public void onDestroy() {
-        removeBlockOverlay();
+        cleanupOnStop();
         super.onDestroy();
+    }
+
+    private void cleanupOnStop() {
+        removeBlockOverlay();
+        stopSiren();
+        mainHandler.removeCallbacks(heartbeatRunnable);
+        mainHandler.removeCallbacks(reelsTickerRunnable);
+        prefsHelper.setServiceRunning(false);
+
+        if (contactObserver != null) {
+            try { getContentResolver().unregisterContentObserver(contactObserver); } catch (Exception ignored) {}
+        }
+
+        if (prefsHelper.isDeviceLinked()) {
+            String deviceId = prefsHelper.getDeviceId();
+            if (settingsListener != null) firebaseHelper.removeSettingsListener(deviceId, settingsListener);
+            if (requestListener != null) firebaseHelper.removeTimeRequestsListener(deviceId, requestListener);
+            if (lockListener != null) firebaseHelper.removeLockListener(deviceId, lockListener);
+            if (sirenListener != null) firebaseHelper.removeSirenListener(deviceId, sirenListener);
+            if (safeZoneListener != null) firebaseHelper.removeSafeZoneListener(deviceId, safeZoneListener);
+        }
     }
 }
