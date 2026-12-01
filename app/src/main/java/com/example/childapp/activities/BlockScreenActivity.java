@@ -15,18 +15,20 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.example.childapp.R;
 import com.example.childapp.services.AppBlockService;
 import com.example.childapp.utils.AppInfoHelper;
+import com.example.childapp.utils.FirebaseHelper;
 import com.example.childapp.utils.PrefsHelper;
 import com.google.android.material.button.MaterialButton;
 
-// [5] BlockScreenActivity: Fullscreen block page + 4-digit dot PIN + 5-min bypass
 public class BlockScreenActivity extends AppCompatActivity {
 
     private TextView tvBlockTitle, tvBlockSubtitle, tvPinError;
     private LinearLayout pinDotsContainer;
+    private MaterialButton btnRequestTime;
     private final View[] pinDots = new View[4];
 
     private final StringBuilder enteredPin = new StringBuilder();
     private PrefsHelper prefsHelper;
+    private FirebaseHelper firebaseHelper;
     private String blockedPackage = "";
     private String blockReason = AppBlockService.REASON_APP_BLOCKED;
 
@@ -36,10 +38,13 @@ public class BlockScreenActivity extends AppCompatActivity {
         setContentView(R.layout.activity_block_screen);
 
         prefsHelper = new PrefsHelper(this);
+        firebaseHelper = new FirebaseHelper(this);
+
         tvBlockTitle = findViewById(R.id.tvBlockTitle);
         tvBlockSubtitle = findViewById(R.id.tvBlockSubtitle);
         tvPinError = findViewById(R.id.tvPinError);
         pinDotsContainer = findViewById(R.id.pinDotsContainer);
+        btnRequestTime = findViewById(R.id.btnRequestTime);
 
         pinDots[0] = findViewById(R.id.dot1);
         pinDots[1] = findViewById(R.id.dot2);
@@ -49,7 +54,19 @@ public class BlockScreenActivity extends AppCompatActivity {
         handleIntent(getIntent());
         setupNumericKeypad();
 
-        // Disable back button -> send to Home screen
+        btnRequestTime.setOnClickListener(v -> {
+            if (!prefsHelper.isDeviceLinked()) return;
+            String pkg = blockedPackage != null ? blockedPackage : "";
+            String appName = !TextUtils.isEmpty(pkg) ? AppInfoHelper.getAppName(this, pkg) : "";
+            btnRequestTime.setEnabled(false);
+            firebaseHelper.ensureSignedIn(ok -> {
+                if (ok) {
+                    firebaseHelper.sendTimeRequest(prefsHelper.getDeviceId(), pkg, appName, blockReason);
+                    Toast.makeText(this, R.string.msg_request_sent, Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
@@ -67,6 +84,7 @@ public class BlockScreenActivity extends AppCompatActivity {
         setIntent(intent);
         handleIntent(intent);
         clearPinInput();
+        btnRequestTime.setEnabled(true);
     }
 
     private void handleIntent(Intent intent) {
@@ -84,6 +102,13 @@ public class BlockScreenActivity extends AppCompatActivity {
         } else if (AppBlockService.REASON_DAILY_LIMIT.equals(blockReason)) {
             tvBlockTitle.setText(R.string.block_title_limit);
             tvBlockSubtitle.setText(R.string.block_desc_limit);
+        } else if (AppBlockService.REASON_APP_TIME_LIMIT.equals(blockReason)) {
+            tvBlockTitle.setText(R.string.block_title_app_limit);
+            tvBlockSubtitle.setText(getString(R.string.block_desc_app_limit, appName));
+        } else if (AppBlockService.REASON_TAMPER_GUARD.equals(blockReason)) {
+            tvBlockTitle.setText(R.string.block_title_tamper);
+            tvBlockSubtitle.setText(R.string.block_desc_tamper);
+            btnRequestTime.setVisibility(View.GONE);
         } else {
             tvBlockTitle.setText(R.string.block_title_app);
             tvBlockSubtitle.setText(TextUtils.isEmpty(appName)
@@ -131,12 +156,20 @@ public class BlockScreenActivity extends AppCompatActivity {
 
     private void verifyPin() {
         if (enteredPin.toString().equals(prefsHelper.getParentPin())) {
-            String target = AppBlockService.REASON_APP_BLOCKED.equals(blockReason)
+            prefsHelper.resetWrongPinCount();
+            String target = (AppBlockService.REASON_APP_BLOCKED.equals(blockReason)
+                    || AppBlockService.REASON_APP_TIME_LIMIT.equals(blockReason))
                     ? blockedPackage : PrefsHelper.BYPASS_GLOBAL;
             prefsHelper.grantPinBypass(target, 5 * 60 * 1000L);
             Toast.makeText(this, R.string.msg_pin_bypass_granted, Toast.LENGTH_SHORT).show();
             finish();
         } else {
+            int wrongCount = prefsHelper.incrementWrongPinCount();
+            if (wrongCount >= 3 && prefsHelper.isDeviceLinked()) {
+                prefsHelper.resetWrongPinCount();
+                firebaseHelper.logTamperAudit(prefsHelper.getDeviceId(),
+                        "TAMPER_WRONG_PIN", "শিশুর ফোনে পরপর ৩ বার ভুল PIN দেওয়া হয়েছে!");
+            }
             tvPinError.setVisibility(View.VISIBLE);
             ObjectAnimator.ofFloat(pinDotsContainer, "translationX",
                     0f, 25f, -25f, 25f, -25f, 15f, -15f, 6f, -6f, 0f)
