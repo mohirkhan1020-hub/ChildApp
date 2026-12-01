@@ -1,6 +1,5 @@
 plugins {
     id 'com.android.application'
-    // Firebase ব্যবহারের জন্য Google Services প্লাগইন
     id 'com.google.gms.google-services'
 }
 
@@ -26,36 +25,21 @@ android {
     }
 
     compileOptions {
-        // Java 8 সাপোর্ট
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
-    }
-
-    buildFeatures {
-        viewBinding true
     }
 }
 
 dependencies {
-    // Core AndroidX & AppCompat (compileSdk 34 compatible)
     implementation 'androidx.core:core:1.13.1'
     implementation 'androidx.appcompat:appcompat:1.7.0'
-
-    // Material Design 3 Components
     implementation 'com.google.android.material:material:1.12.0'
-
-    // Layout & ViewPager2
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'androidx.viewpager2:viewpager2:1.1.0'
-
-    // হালকা MVVM Architecture (ViewModel & LiveData)
     implementation 'androidx.lifecycle:lifecycle-viewmodel:2.8.4'
     implementation 'androidx.lifecycle:lifecycle-livedata:2.8.4'
-
-    // Background Tasks (WorkManager)
     implementation 'androidx.work:work-runtime:2.9.1'
 
-    // Firebase BoM (Realtime Database + Anonymous Auth)
     implementation platform('com.google.firebase:firebase-bom:33.5.1')
     implementation 'com.google.firebase:firebase-database'
     implementation 'com.google.firebase:firebase-auth'
