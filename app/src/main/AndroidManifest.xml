@@ -5,6 +5,10 @@
     <!-- ইন্টারনেট ও নেটওয়ার্ক চেক -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <!-- Phase 2: GPS Location & Safe Zone পারমিশন -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
 
     <!-- Foreground Service (Android 14 / Target 34 সহ) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
