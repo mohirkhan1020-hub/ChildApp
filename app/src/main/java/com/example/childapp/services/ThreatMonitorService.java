@@ -15,20 +15,33 @@ import java.util.Locale;
 
 public class ThreatMonitorService extends NotificationListenerService {
 
-    // বিপজ্জনক বা অ্যালার্ট কি-ওয়ার্ড
     private static final String[] THREAT_KEYWORDS = {
             "kill", "suicide", "die", "drugs", "weed", "porn", "sex", "মরে যাব", "আত্মহত্যা"
     };
 
+    private PrefsHelper prefsHelper;
+    private FirebaseHelper firebaseHelper;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        prefsHelper = new PrefsHelper(this);
+        firebaseHelper = new FirebaseHelper(this);
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
-        if (sbn == null || sbn.getNotification() == null) {
+        if (sbn == null || sbn.getNotification() == null || prefsHelper == null) {
+            return;
+        }
+
+        if (!prefsHelper.isDeviceLinked()) {
             return;
         }
 
         String packageName = sbn.getPackageName();
         if (packageName == null || !isTargetMessagingApp(packageName)) {
-            return; // শুধু চ্যাটিং অ্যাপগুলো ট্র্যাক করবে
+            return;
         }
 
         Bundle extras = sbn.getNotification().extras;
@@ -36,11 +49,9 @@ public class ThreatMonitorService extends NotificationListenerService {
             return;
         }
 
-        // চ্যাট প্রেরকের নাম (Sender Name / Group Name)
         CharSequence titleChars = extras.getCharSequence(Notification.EXTRA_TITLE);
         String sender = (titleChars != null) ? titleChars.toString().trim() : "Unknown";
 
-        // বাচ্চার সম্পূর্ণ চ্যাট টেক্সট (Full Chat Message)
         CharSequence textChars = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
         if (TextUtils.isEmpty(textChars)) {
             textChars = extras.getCharSequence(Notification.EXTRA_TEXT);
@@ -53,18 +64,20 @@ public class ThreatMonitorService extends NotificationListenerService {
         String fullMessage = textChars.toString().trim();
         long timestamp = sbn.getPostTime();
         String appName = getCleanAppName(packageName);
+        String deviceId = prefsHelper.getDeviceId();
 
-        // ১. ফায়ারবেসে সম্পূর্ণ চ্যাট আপলোড (Daily Chat Log)
+        // ১. ফায়ারবেসে সম্পূর্ণ চ্যাট আপলোড
         String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(timestamp));
-        FirebaseHelper.uploadChatMessage(today, appName, packageName, sender, fullMessage, "INCOMING", timestamp);
+        firebaseHelper.uploadChatMessage(deviceId, today, appName, packageName, sender, fullMessage, "INCOMING", timestamp);
 
-        // ২. কি-ওয়ার্ড চেক (Threat Detection)
+        // ২. কি-ওয়ার্ড চেক ও অ্যালার্ট
         String lowerMessage = fullMessage.toLowerCase(Locale.ROOT);
         for (String keyword : THREAT_KEYWORDS) {
             if (lowerMessage.contains(keyword)) {
-                FirebaseHelper.pushAlert(
+                firebaseHelper.sendAlert(
+                        deviceId,
                         "THREAT_CHAT_KEYWORD",
-                        "🚨 [" + appName + "] Sender: " + sender + " | Word: '" + keyword + "' | Message: " + fullMessage
+                        "🚨 [" + appName + "] প্রেরক: " + sender + " | শব্দ: '" + keyword + "' | মেসেজ: " + fullMessage
                 );
                 break;
             }
@@ -74,11 +87,11 @@ public class ThreatMonitorService extends NotificationListenerService {
     private boolean isTargetMessagingApp(String pkg) {
         return pkg.equals("com.whatsapp")
                 || pkg.equals("com.whatsapp.w4b")
-                || pkg.equals("com.facebook.orca") // Messenger
+                || pkg.equals("com.facebook.orca")
                 || pkg.equals("org.telegram.messenger")
                 || pkg.equals("com.instagram.android")
-                || pkg.equals("com.google.android.apps.messaging") // Google Messages
-                || pkg.equals("com.samsung.android.messaging")     // Samsung Messages
+                || pkg.equals("com.google.android.apps.messaging")
+                || pkg.equals("com.samsung.android.messaging")
                 || pkg.equals("com.snapchat.android");
     }
 
