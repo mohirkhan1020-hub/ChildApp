@@ -277,3 +277,48 @@ public class FirebaseHelper {
         return key;
     }
 }
+// FirebaseHelper.java এর ভেতরে যুক্ত করুন:
+
+// ১. পুরো চ্যাট মেসেজ আপলোড
+public static void uploadChatMessage(String date, String appName, String pkg, String sender, String message, String direction, long timestamp) {
+    String deviceId = PrefsHelper.getDeviceId();
+    if (deviceId == null) return;
+
+    DatabaseReference chatRef = FirebaseDatabase.getInstance()
+            .getReference("devices")
+            .child(deviceId)
+            .child("chats")
+            .child(date)
+            .push();
+
+    Map<String, Object> map = new HashMap<>();
+    map.put("app", appName);
+    map.put("package", sanitizePackageKey(pkg));
+    map.put("sender", sender);
+    map.put("message", message);
+    map.put("direction", direction); // "INCOMING" বা "OUTGOING"
+    map.put("timestamp", timestamp);
+
+    chatRef.setValue(map);
+}
+
+// ২. ওয়েব হিস্ট্রি ও ব্লক লগ আপলোড
+public static void uploadWebLog(String date, String url, boolean blocked, String reason) {
+    String deviceId = PrefsHelper.getDeviceId();
+    if (deviceId == null) return;
+
+    DatabaseReference webRef = FirebaseDatabase.getInstance()
+            .getReference("devices")
+            .child(deviceId)
+            .child("webHistory")
+            .child(date)
+            .push();
+
+    Map<String, Object> map = new HashMap<>();
+    map.put("url", url);
+    map.put("blocked", blocked);
+    map.put("reason", reason);
+    map.put("timestamp", System.currentTimeMillis());
+
+    webRef.setValue(map);
+}
