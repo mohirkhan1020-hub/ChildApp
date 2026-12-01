@@ -41,16 +41,21 @@ import com.google.firebase.database.ValueEventListener;
 
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * AccessibilityService (Android 7 - Android 16 / MagicOS 10 compatible):
- * ১. ব্লক করা অ্যাপ খুললেই performGlobalAction(GLOBAL_ACTION_HOME) দিয়ে বন্ধ করে
- * ২. Android 15/16 BAL ব্লক এড়াতে সরাসরি TYPE_ACCESSIBILITY_OVERLAY দিয়ে ব্লক ও PIN স্ক্রিন দেখায়
+ * AppBlockService (Pro Phase 1 - Android 7 to 16 compatible):
+ * - App Blocklist, Per-App Limit, Multi-Slot Weekly Schedule, Study-to-Earn Bonus
+ * - Settings / Uninstall / Play Store Anti-Tamper Guard
+ * - "+15 Min" Unlock Request real-time approval listener
  */
 public class AppBlockService extends AccessibilityService {
 
@@ -62,6 +67,8 @@ public class AppBlockService extends AccessibilityService {
     public static final String REASON_APP_BLOCKED = "APP_BLOCKED";
     public static final String REASON_SLEEP_SCHEDULE = "SLEEP_SCHEDULE";
     public static final String REASON_DAILY_LIMIT = "DAILY_LIMIT";
+    public static final String REASON_APP_TIME_LIMIT = "APP_TIME_LIMIT";
+    public static final String REASON_TAMPER_GUARD = "TAMPER_GUARD";
 
     private static final long BLOCK_COOLDOWN_MS = 1000L;
     private static final long USAGE_CHECK_INTERVAL_MS = 30_000L;
@@ -69,14 +76,21 @@ public class AppBlockService extends AccessibilityService {
     private PrefsHelper prefsHelper;
     private FirebaseHelper firebaseHelper;
     private ValueEventListener settingsListener;
+    private ValueEventListener requestListener;
     private WindowManager windowManager;
 
     private final Set<String> blockedAppsCache = new HashSet<>();
+    private final Set<String> studyAppsCache = new HashSet<>();
+    private final Map<String, Integer> perAppLimitsCache = new HashMap<>();
+    private final List<String> multiSchedulesCache = new ArrayList<>();
+    private final Map<String, Long> appUsageCache = new HashMap<>();
     private final Set<String> essentialWhitelist = new HashSet<>();
 
     private String lastBlockedPackage = "";
     private long lastBlockLaunchTime = 0L;
     private long lastUsageCheckTime = 0L;
+    private long lastTamperAlertTime = 0L;
+    private int dynamicStudyBonusMin = 0;
 
     private View overlayView = null;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -93,26 +107,36 @@ public class AppBlockService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
-        Log.d(TAG, "AppBlockService connected");
-
         AccessibilityServiceInfo info = getServiceInfo();
         if (info != null) {
             info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                    | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
+                    | AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                    | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
             info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC;
-            info.notificationTimeout = 100;
+            info.notificationTimeout = 150;
             setServiceInfo(info);
         }
 
         prefsHelper.setServiceRunning(true);
-        blockedAppsCache.clear();
-        blockedAppsCache.addAll(prefsHelper.getBlockedApps());
+        loadCachesFromPrefs();
 
         firebaseHelper.ensureSignedIn(ok -> {
             if (ok) {
                 attachSettingsListener();
+                attachRequestListener();
             }
         });
+    }
+
+    private void loadCachesFromPrefs() {
+        blockedAppsCache.clear();
+        blockedAppsCache.addAll(prefsHelper.getBlockedApps());
+        studyAppsCache.clear();
+        studyAppsCache.addAll(prefsHelper.getStudyApps());
+        perAppLimitsCache.clear();
+        perAppLimitsCache.putAll(prefsHelper.getPerAppLimits());
+        multiSchedulesCache.clear();
+        multiSchedulesCache.addAll(prefsHelper.getMultiSchedules());
     }
 
     private void initEssentialWhitelist() {
@@ -139,31 +163,63 @@ public class AppBlockService extends AccessibilityService {
         settingsListener = new ValueEventListener() {
             @Override
             public void onDataChange(@NonNull DataSnapshot snapshot) {
-                Set<String> newBlocked = new HashSet<>();
-                DataSnapshot blockedSnap = snapshot.child("blockedApps");
-                if (blockedSnap.exists()) {
-                    for (DataSnapshot child : blockedSnap.getChildren()) {
-                        Object val = child.getValue();
-                        if (val instanceof String) {
-                            String strPkg = ((String) val).trim();
-                            if (!TextUtils.isEmpty(strPkg)) {
-                                newBlocked.add(strPkg);
-                            }
-                        } else if (val instanceof Boolean && Boolean.TRUE.equals(val)) {
-                            String key = child.getKey();
-                            if (!TextUtils.isEmpty(key)) {
-                                newBlocked.add(FirebaseHelper.unsanitizePackageKey(key));
-                            }
-                        }
-                    }
-                }
+                // ১. Blocked Apps
+                Set<String> newBlocked = parsePackageSet(snapshot.child("blockedApps"));
                 blockedAppsCache.clear();
                 blockedAppsCache.addAll(newBlocked);
                 prefsHelper.setBlockedApps(newBlocked);
 
+                // ২. Study Apps (Study-to-Earn Bonus)
+                Set<String> newStudy = parsePackageSet(snapshot.child("studyApps"));
+                studyAppsCache.clear();
+                studyAppsCache.addAll(newStudy);
+                prefsHelper.setStudyApps(newStudy);
+
+                // ৩. Per-App Limits
+                Map<String, Integer> newLimits = new HashMap<>();
+                DataSnapshot limitsSnap = snapshot.child("perAppLimits");
+                for (DataSnapshot c : limitsSnap.getChildren()) {
+                    if (c.getKey() != null && c.getValue() instanceof Number) {
+                        int min = ((Number) c.getValue()).intValue();
+                        if (min > 0) {
+                            newLimits.put(FirebaseHelper.unsanitizePackageKey(c.getKey()), min);
+                        }
+                    }
+                }
+                perAppLimitsCache.clear();
+                perAppLimitsCache.putAll(newLimits);
+                prefsHelper.setPerAppLimits(newLimits);
+
+                // ৪. Multi-Slot Weekly Schedules
+                List<String> newSchedules = new ArrayList<>();
+                DataSnapshot schedSnap = snapshot.child("schedules");
+                for (DataSnapshot c : schedSnap.getChildren()) {
+                    Object start = c.child("start").getValue();
+                    Object end = c.child("end").getValue();
+                    Object days = c.child("days").getValue();
+                    if (start != null && end != null) {
+                        String daysStr = days != null ? days.toString() : "ALL";
+                        newSchedules.add(start.toString() + "|" + end.toString() + "|" + daysStr);
+                    }
+                }
+                multiSchedulesCache.clear();
+                multiSchedulesCache.addAll(newSchedules);
+                prefsHelper.setMultiSchedules(newSchedules);
+
+                // ৫. Anti-Tamper Flags
+                DataSnapshot tamperSnap = snapshot.child("antiTamper");
+                if (tamperSnap.exists()) {
+                    Boolean gs = tamperSnap.child("guardSettings").getValue(Boolean.class);
+                    Boolean gp = tamperSnap.child("guardPlayStore").getValue(Boolean.class);
+                    Boolean al = tamperSnap.child("autoLockNewApps").getValue(Boolean.class);
+                    if (gs != null) prefsHelper.setGuardSettingsEnabled(gs);
+                    if (gp != null) prefsHelper.setGuardPlayStoreEnabled(gp);
+                    if (al != null) prefsHelper.setAutoLockNewApps(al);
+                }
+
+                // ৬. Global Daily Limit, Sleep Schedule & PIN
                 Object limitObj = snapshot.child("dailyLimitMin").getValue();
-                int limit = (limitObj instanceof Number) ? ((Number) limitObj).intValue() : 0;
-                prefsHelper.setDailyLimitMin(limit);
+                prefsHelper.setDailyLimitMin(limitObj instanceof Number ? ((Number) limitObj).intValue() : 0);
 
                 Object startObj = snapshot.child("sleepStart").getValue();
                 Object endObj = snapshot.child("sleepEnd").getValue();
@@ -180,20 +236,82 @@ public class AppBlockService extends AccessibilityService {
 
             @Override
             public void onCancelled(@NonNull DatabaseError error) {
-                Log.e(TAG, "Settings sync failed: " + error.getMessage());
+                Log.e(TAG, "Settings sync error: " + error.getMessage());
             }
         };
 
         firebaseHelper.listenToSettings(deviceId, settingsListener);
     }
 
+    private void attachRequestListener() {
+        if (!prefsHelper.isDeviceLinked()) return;
+        String deviceId = prefsHelper.getDeviceId();
+        if (TextUtils.isEmpty(deviceId)) return;
+
+        if (requestListener != null) {
+            firebaseHelper.removeTimeRequestsListener(deviceId, requestListener);
+        }
+
+        requestListener = new ValueEventListener() {
+            @Override
+            public void onDataChange(@NonNull DataSnapshot snapshot) {
+                String today = AppInfoHelper.getTodayDateKey();
+                for (DataSnapshot req : snapshot.getChildren()) {
+                    String status = req.child("status").getValue(String.class);
+                    if ("APPROVED".equals(status) && req.getKey() != null) {
+                        String pkg = req.child("packageName").getValue(String.class);
+                        String reason = req.child("reason").getValue(String.class);
+                        Object minsObj = req.child("minutes").getValue();
+                        int mins = minsObj instanceof Number ? ((Number) minsObj).intValue() : 15;
+
+                        if (REASON_DAILY_LIMIT.equals(reason) || REASON_SLEEP_SCHEDULE.equals(reason)) {
+                            prefsHelper.grantPinBypass(PrefsHelper.BYPASS_GLOBAL, mins * 60_000L);
+                            prefsHelper.addApprovedBonusMin(today, mins);
+                        } else if (!TextUtils.isEmpty(pkg)) {
+                            prefsHelper.grantPinBypass(pkg, mins * 60_000L);
+                        } else {
+                            prefsHelper.grantPinBypass(PrefsHelper.BYPASS_GLOBAL, mins * 60_000L);
+                        }
+
+                        firebaseHelper.markRequestConsumed(deviceId, req.getKey());
+                        mainHandler.post(() -> {
+                            removeBlockOverlay();
+                            Toast.makeText(AppBlockService.this,
+                                    "প্যারেন্ট +" + mins + " মিনিট সময় অনুমোদন করেছেন!",
+                                    Toast.LENGTH_LONG).show();
+                        });
+                    }
+                }
+            }
+
+            @Override
+            public void onCancelled(@NonNull DatabaseError error) {}
+        };
+
+        firebaseHelper.listenToTimeRequests(deviceId, requestListener);
+    }
+
+    private Set<String> parsePackageSet(DataSnapshot snap) {
+        Set<String> set = new HashSet<>();
+        if (snap == null || !snap.exists()) return set;
+        for (DataSnapshot child : snap.getChildren()) {
+            Object val = child.getValue();
+            if (val instanceof String) {
+                String s = ((String) val).trim();
+                if (!TextUtils.isEmpty(s)) set.add(s);
+            } else if (val instanceof Boolean && Boolean.TRUE.equals(val) && child.getKey() != null) {
+                set.add(FirebaseHelper.unsanitizePackageKey(child.getKey()));
+            }
+        }
+        return set;
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || !prefsHelper.isDeviceLinked()) return;
 
-        if (settingsListener == null) {
-            attachSettingsListener();
-        }
+        if (settingsListener == null) attachSettingsListener();
+        if (requestListener == null) attachRequestListener();
 
         String packageName = extractForegroundPackage(event);
         if (TextUtils.isEmpty(packageName) || isEssentialPackage(packageName)) {
@@ -204,10 +322,89 @@ public class AppBlockService extends AccessibilityService {
             return;
         }
 
+        // ১. আগে Anti-Tamper গার্ড চেক (Settings, Uninstall, Play Store)
+        if (isTamperScreen(packageName)) {
+            long now = System.currentTimeMillis();
+            if (now - lastTamperAlertTime > 10_000L) {
+                lastTamperAlertTime = now;
+                firebaseHelper.logTamperAudit(prefsHelper.getDeviceId(),
+                        "TAMPER_SETTINGS_ACCESS",
+                        "শিশু সুরক্ষিত সেটিংস বা প্লে স্টোর খোলার চেষ্টা করেছে (" + packageName + ")।");
+            }
+            blockAppNow(packageName, REASON_TAMPER_GUARD);
+            return;
+        }
+
+        // Content-changed ইভেন্ট শুধু Tamper/Settings স্ক্রিন ধরার জন্য, বাকি অ্যাপ ব্লকিং WindowStateChanged-এ
+        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            return;
+        }
+
         String blockReason = checkBlockCondition(packageName);
         if (blockReason != null) {
             blockAppNow(packageName, blockReason);
         }
+    }
+
+    /**
+     * Settings-এর স্পেসিফিক প্রটেকশন পেজ (App Info/Accessibility/Device Admin/Uninstall) ও Play Store শনাক্ত করা
+     */
+    private boolean isTamperScreen(String packageName) {
+        if (prefsHelper.isGuardPlayStoreEnabled() && "com.android.vending".equals(packageName)) {
+            return true;
+        }
+        if (!prefsHelper.isGuardSettingsEnabled()) {
+            return false;
+        }
+
+        boolean isSettingsOrInstaller = packageName.contains("settings")
+                || packageName.contains("packageinstaller")
+                || packageName.contains("securitycenter");
+
+        if (!isSettingsOrInstaller) return false;
+
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return false;
+
+        boolean sensitive = containsSensitiveText(root, new int[]{0});
+        root.recycle();
+        return sensitive;
+    }
+
+    private boolean containsSensitiveText(AccessibilityNodeInfo node, int[] visitedCount) {
+        if (node == null || visitedCount[0] > 45) return false;
+        visitedCount[0]++;
+
+        CharSequence text = node.getText();
+        CharSequence desc = node.getContentDescription();
+        if (matchesSensitiveKeyword(text) || matchesSensitiveKeyword(desc)) {
+            return true;
+        }
+
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                boolean found = containsSensitiveText(child, visitedCount);
+                child.recycle();
+                if (found) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesSensitiveKeyword(CharSequence cs) {
+        if (TextUtils.isEmpty(cs)) return false;
+        String s = cs.toString().toLowerCase(Locale.US);
+        return s.contains("child guard")
+                || s.contains("চাইল্ড গার্ড")
+                || s.contains("child guard app blocker")
+                || s.contains("device admin")
+                || s.contains("ডিভাইস অ্যাডমিন")
+                || s.contains("accessibility")
+                || s.contains("অ্যাক্সেসিবিলিটি")
+                || s.contains("developer options")
+                || s.contains("force stop")
+                || s.contains("restricted setting");
     }
 
     private String extractForegroundPackage(AccessibilityEvent event) {
@@ -224,12 +421,8 @@ public class AppBlockService extends AccessibilityService {
     }
 
     private boolean isEssentialPackage(String packageName) {
-        if (essentialWhitelist.contains(packageName)) {
-            return true;
-        }
-        if (packageName.equals(getDefaultLauncherPackage())) {
-            return true;
-        }
+        if (essentialWhitelist.contains(packageName)) return true;
+        if (packageName.equals(getDefaultLauncherPackage())) return true;
         String defaultIme = Settings.Secure.getString(
                 getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
         if (!TextUtils.isEmpty(defaultIme)) {
@@ -251,11 +444,16 @@ public class AppBlockService extends AccessibilityService {
     }
 
     private String checkBlockCondition(String packageName) {
-        if (isWithinSleepSchedule()) {
+        refreshUsageIfNeeded();
+
+        if (isWithinAnySchedule()) {
             return REASON_SLEEP_SCHEDULE;
         }
-        if (isDailyLimitExceeded()) {
+        if (!studyAppsCache.contains(packageName) && isDailyLimitExceeded()) {
             return REASON_DAILY_LIMIT;
+        }
+        if (isPerAppLimitExceeded(packageName)) {
+            return REASON_APP_TIME_LIMIT;
         }
         Set<String> currentBlocked = blockedAppsCache.isEmpty()
                 ? prefsHelper.getBlockedApps()
@@ -266,59 +464,88 @@ public class AppBlockService extends AccessibilityService {
         return null;
     }
 
-    private boolean isWithinSleepSchedule() {
-        String startStr = prefsHelper.getSleepStart();
-        String endStr = prefsHelper.getSleepEnd();
-        if (TextUtils.isEmpty(startStr) || TextUtils.isEmpty(endStr)) {
-            return false;
+    private void refreshUsageIfNeeded() {
+        long now = System.currentTimeMillis();
+        if (now - lastUsageCheckTime > USAGE_CHECK_INTERVAL_MS) {
+            lastUsageCheckTime = now;
+            long todayTotal = AppInfoHelper.getTodayTotalUsageMinutes(this);
+            prefsHelper.setTodayScreenTimeMin(todayTotal);
+
+            Map<String, Long> perApp = AppInfoHelper.getTodayAppUsageMinutes(this);
+            appUsageCache.clear();
+            appUsageCache.putAll(perApp);
+
+            // Study-to-Earn: প্রতি ২ মিনিট পড়াশোনার অ্যাপে ১ মিনিট বোনাস
+            long studyTotal = 0L;
+            for (String studyPkg : studyAppsCache) {
+                Long u = appUsageCache.get(studyPkg);
+                if (u != null) studyTotal += u;
+            }
+            dynamicStudyBonusMin = (int) (studyTotal / 2L);
+        }
+    }
+
+    private boolean isWithinAnySchedule() {
+        String sleepStart = prefsHelper.getSleepStart();
+        String sleepEnd = prefsHelper.getSleepEnd();
+        if (isNowWithinTimeRange(sleepStart, sleepEnd)) {
+            return true;
         }
 
-        try {
-            SimpleDateFormat sdf = new SimpleDateFormat("HH:mm", Locale.US);
-            Date startTime = sdf.parse(startStr);
-            Date endTime = sdf.parse(endStr);
+        String todayShort = new SimpleDateFormat("EEE", Locale.US)
+                .format(new Date()).toUpperCase(Locale.US);
 
-            Calendar nowCal = Calendar.getInstance();
-            String nowStr = String.format(Locale.US, "%02d:%02d",
-                    nowCal.get(Calendar.HOUR_OF_DAY), nowCal.get(Calendar.MINUTE));
-            Date nowTime = sdf.parse(nowStr);
-
-            if (startTime == null || endTime == null || nowTime == null) return false;
-
-            long startMs = startTime.getTime();
-            long endMs = endTime.getTime();
-            long nowMs = nowTime.getTime();
-
-            if (startMs < endMs) {
-                return nowMs >= startMs && nowMs < endMs;
-            } else if (startMs > endMs) {
-                return nowMs >= startMs || nowMs < endMs;
+        for (String slot : multiSchedulesCache) {
+            String[] parts = slot.split("\\|");
+            if (parts.length >= 2) {
+                String days = parts.length >= 3 ? parts[2].toUpperCase(Locale.US) : "ALL";
+                if (days.contains("ALL") || days.contains(todayShort)) {
+                    if (isNowWithinTimeRange(parts[0], parts[1])) {
+                        return true;
+                    }
+                }
             }
-        } catch (ParseException e) {
-            Log.e(TAG, "Invalid schedule format: " + e.getMessage());
         }
         return false;
     }
 
-    private boolean isDailyLimitExceeded() {
-        int limitMin = prefsHelper.getDailyLimitMin();
-        if (limitMin <= 0) return false;
+    private boolean isNowWithinTimeRange(String startStr, String endStr) {
+        if (TextUtils.isEmpty(startStr) || TextUtils.isEmpty(endStr)) return false;
+        try {
+            SimpleDateFormat sdf = new SimpleDateFormat("HH:mm", Locale.US);
+            Date startTime = sdf.parse(startStr);
+            Date endTime = sdf.parse(endStr);
+            Calendar nowCal = Calendar.getInstance();
+            String nowStr = String.format(Locale.US, "%02d:%02d",
+                    nowCal.get(Calendar.HOUR_OF_DAY), nowCal.get(Calendar.MINUTE));
+            Date nowTime = sdf.parse(nowStr);
+            if (startTime == null || endTime == null || nowTime == null) return false;
 
-        long now = System.currentTimeMillis();
-        if (now - lastUsageCheckTime > USAGE_CHECK_INTERVAL_MS) {
-            lastUsageCheckTime = now;
-            long todayMinutes = AppInfoHelper.getTodayTotalUsageMinutes(this);
-            prefsHelper.setTodayScreenTimeMin(todayMinutes);
-            prefsHelper.setDailyLimitReached(todayMinutes >= limitMin);
-        }
-        return prefsHelper.isDailyLimitReached()
-                || prefsHelper.getTodayScreenTimeMin() >= limitMin;
+            long s = startTime.getTime(), e = endTime.getTime(), n = nowTime.getTime();
+            if (s < e) return n >= s && n < e;
+            if (s > e) return n >= s || n < e;
+        } catch (ParseException ignored) {}
+        return false;
     }
 
-    /**
-     * ১. প্রথমে GLOBAL_ACTION_HOME দিয়ে ব্লক করা অ্যাপ সাথে সাথে বন্ধ করে
-     * ২. এরপর TYPE_ACCESSIBILITY_OVERLAY দিয়ে ব্লক ও PIN স্ক্রিন দেখায়
-     */
+    private boolean isDailyLimitExceeded() {
+        int baseLimit = prefsHelper.getDailyLimitMin();
+        if (baseLimit <= 0) return false;
+
+        int approvedBonus = prefsHelper.getTodayBonusMin(AppInfoHelper.getTodayDateKey());
+        int effectiveLimit = baseLimit + dynamicStudyBonusMin + approvedBonus;
+        boolean exceeded = prefsHelper.getTodayScreenTimeMin() >= effectiveLimit;
+        prefsHelper.setDailyLimitReached(exceeded);
+        return exceeded;
+    }
+
+    private boolean isPerAppLimitExceeded(String packageName) {
+        Integer appLimit = perAppLimitsCache.get(packageName);
+        if (appLimit == null || appLimit <= 0) return false;
+        Long used = appUsageCache.get(packageName);
+        return used != null && used >= appLimit;
+    }
+
     private void blockAppNow(String packageName, String reason) {
         long now = System.currentTimeMillis();
         if (packageName.equals(lastBlockedPackage) && (now - lastBlockLaunchTime) < BLOCK_COOLDOWN_MS) {
@@ -327,9 +554,7 @@ public class AppBlockService extends AccessibilityService {
         lastBlockedPackage = packageName;
         lastBlockLaunchTime = now;
 
-        // ব্লক করা অ্যাপ থেকে সাথে সাথে বের করে দেওয়া (Android 16-তেও শতভাগ কাজ করে)
         performGlobalAction(GLOBAL_ACTION_HOME);
-
         mainHandler.post(() -> showBlockOverlay(packageName, reason));
     }
 
@@ -346,6 +571,7 @@ public class AppBlockService extends AccessibilityService {
             TextView tvSubtitle = overlayView.findViewById(R.id.tvBlockSubtitle);
             TextView tvPinError = overlayView.findViewById(R.id.tvPinError);
             LinearLayout pinDotsContainer = overlayView.findViewById(R.id.pinDotsContainer);
+            MaterialButton btnRequestTime = overlayView.findViewById(R.id.btnRequestTime);
 
             View[] pinDots = new View[]{
                     overlayView.findViewById(R.id.dot1),
@@ -361,6 +587,13 @@ public class AppBlockService extends AccessibilityService {
             } else if (REASON_DAILY_LIMIT.equals(reason)) {
                 tvTitle.setText(R.string.block_title_limit);
                 tvSubtitle.setText(R.string.block_desc_limit);
+            } else if (REASON_APP_TIME_LIMIT.equals(reason)) {
+                tvTitle.setText(R.string.block_title_app_limit);
+                tvSubtitle.setText(getString(R.string.block_desc_app_limit, appName));
+            } else if (REASON_TAMPER_GUARD.equals(reason)) {
+                tvTitle.setText(R.string.block_title_tamper);
+                tvSubtitle.setText(R.string.block_desc_tamper);
+                btnRequestTime.setVisibility(View.GONE);
             } else {
                 tvTitle.setText(R.string.block_title_app);
                 tvSubtitle.setText(TextUtils.isEmpty(appName)
@@ -368,8 +601,13 @@ public class AppBlockService extends AccessibilityService {
                         : getString(R.string.block_desc_app_named, appName));
             }
 
-            final StringBuilder enteredPin = new StringBuilder();
+            btnRequestTime.setOnClickListener(v -> {
+                btnRequestTime.setEnabled(false);
+                firebaseHelper.sendTimeRequest(prefsHelper.getDeviceId(), packageName, appName, reason);
+                Toast.makeText(this, R.string.msg_request_sent, Toast.LENGTH_SHORT).show();
+            });
 
+            final StringBuilder enteredPin = new StringBuilder();
             int[] keyIds = {
                     R.id.btnKey0, R.id.btnKey1, R.id.btnKey2, R.id.btnKey3, R.id.btnKey4,
                     R.id.btnKey5, R.id.btnKey6, R.id.btnKey7, R.id.btnKey8, R.id.btnKey9
@@ -394,12 +632,19 @@ public class AppBlockService extends AccessibilityService {
 
                     if (enteredPin.length() == 4) {
                         if (enteredPin.toString().equals(prefsHelper.getParentPin())) {
-                            String target = REASON_APP_BLOCKED.equals(reason)
+                            prefsHelper.resetWrongPinCount();
+                            String target = (REASON_APP_BLOCKED.equals(reason) || REASON_APP_TIME_LIMIT.equals(reason))
                                     ? packageName : PrefsHelper.BYPASS_GLOBAL;
-                            prefsHelper.grantPinBypass(target, 5 * 60 * 1000L);
+                            prefsHelper.grantPinBypass(target, 5 * 60_000L);
                             Toast.makeText(this, R.string.msg_pin_bypass_granted, Toast.LENGTH_SHORT).show();
                             removeBlockOverlay();
                         } else {
+                            int wrongCount = prefsHelper.incrementWrongPinCount();
+                            if (wrongCount >= 3 && prefsHelper.isDeviceLinked()) {
+                                prefsHelper.resetWrongPinCount();
+                                firebaseHelper.logTamperAudit(prefsHelper.getDeviceId(),
+                                        "TAMPER_WRONG_PIN", "শিশুর ফোনে পরপর ৩ বার ভুল PIN দেওয়া হয়েছে!");
+                            }
                             tvPinError.setVisibility(View.VISIBLE);
                             ObjectAnimator.ofFloat(pinDotsContainer, "translationX",
                                     0f, 25f, -25f, 25f, -25f, 15f, -15f, 6f, -6f, 0f)
@@ -421,7 +666,6 @@ public class AppBlockService extends AccessibilityService {
                 }
             });
 
-            // ব্যাক বাটন চাপলে ওভারলে সরে হোম স্ক্রিনে থাকবে (ব্লক করা অ্যাপে ফিরবে না)
             overlayView.setFocusableInTouchMode(true);
             overlayView.requestFocus();
             overlayView.setOnKeyListener((v, keyCode, event) -> {
@@ -445,7 +689,6 @@ public class AppBlockService extends AccessibilityService {
                     PixelFormat.TRANSLUCENT
             );
             params.gravity = Gravity.CENTER;
-
             windowManager.addView(overlayView, params);
         } catch (Exception e) {
             Log.e(TAG, "Overlay failed, fallback to Activity: " + e.getMessage());
@@ -462,8 +705,7 @@ public class AppBlockService extends AccessibilityService {
         if (overlayView != null && windowManager != null) {
             try {
                 windowManager.removeViewImmediate(overlayView);
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
             overlayView = null;
         }
     }
@@ -494,6 +736,10 @@ public class AppBlockService extends AccessibilityService {
             if (settingsListener != null) {
                 firebaseHelper.removeSettingsListener(deviceId, settingsListener);
                 settingsListener = null;
+            }
+            if (requestListener != null) {
+                firebaseHelper.removeTimeRequestsListener(deviceId, requestListener);
+                requestListener = null;
             }
             firebaseHelper.sendAlert(
                     deviceId,
