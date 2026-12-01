@@ -143,6 +143,16 @@
                 <data android:scheme="package" />
             </intent-filter>
         </receiver>
+      <!-- Tamper Receiver: Airplane Mode ও SIM কার্ড পরিবর্তন অ্যালার্ট -->
+        <receiver
+            android:name=".receivers.TamperReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.AIRPLANE_MODE" />
+                <action android:name="android.intent.action.SIM_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
 
     </application>
 
