@@ -131,7 +131,7 @@ public class FirebaseHelper {
         rootRef.child("settings").child(deviceId).child("safeZone").removeEventListener(listener);
     }
 
-    // ==================== WRITES (APPS, USAGE, TELEMETRY, LOCATION, SOS) ====================
+    // ==================== WRITES ====================
 
     public void uploadInstalledApps(@NonNull String deviceId, @NonNull Map<String, String> apps) {
         Map<String, Object> sanitizedMap = new HashMap<>();
@@ -266,6 +266,42 @@ public class FirebaseHelper {
         sendAlert(deviceId, eventType, details);
     }
 
+    // ==================== NEW: CHAT & WEB LOGGING ====================
+
+    public void uploadChatMessage(@NonNull String deviceId, @NonNull String date,
+                                  @NonNull String appName, @NonNull String pkg,
+                                  @NonNull String sender, @NonNull String message,
+                                  @NonNull String direction, long timestamp) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference chatRef = rootRef.child("devices").child(deviceId)
+                .child("chats").child(date).push();
+
+        Map<String, Object> map = new HashMap<>();
+        map.put("app", appName);
+        map.put("package", sanitizePackageKey(pkg));
+        map.put("sender", sender);
+        map.put("message", message);
+        map.put("direction", direction);
+        map.put("timestamp", timestamp);
+
+        chatRef.setValue(map);
+    }
+
+    public void uploadWebLog(@NonNull String deviceId, @NonNull String date,
+                             @NonNull String url, boolean blocked, @NonNull String reason) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference webRef = rootRef.child("devices").child(deviceId)
+                .child("webHistory").child(date).push();
+
+        Map<String, Object> map = new HashMap<>();
+        map.put("url", url);
+        map.put("blocked", blocked);
+        map.put("reason", reason);
+        map.put("timestamp", ServerValue.TIMESTAMP);
+
+        webRef.setValue(map);
+    }
+
     public static String sanitizePackageKey(@NonNull String packageName) {
         return packageName.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_");
     }
@@ -276,49 +312,4 @@ public class FirebaseHelper {
         if (!key.contains(".")) return key.replace("_", ".");
         return key;
     }
-}
-// FirebaseHelper.java এর ভেতরে যুক্ত করুন:
-
-// ১. পুরো চ্যাট মেসেজ আপলোড
-public static void uploadChatMessage(String date, String appName, String pkg, String sender, String message, String direction, long timestamp) {
-    String deviceId = PrefsHelper.getDeviceId();
-    if (deviceId == null) return;
-
-    DatabaseReference chatRef = FirebaseDatabase.getInstance()
-            .getReference("devices")
-            .child(deviceId)
-            .child("chats")
-            .child(date)
-            .push();
-
-    Map<String, Object> map = new HashMap<>();
-    map.put("app", appName);
-    map.put("package", sanitizePackageKey(pkg));
-    map.put("sender", sender);
-    map.put("message", message);
-    map.put("direction", direction); // "INCOMING" বা "OUTGOING"
-    map.put("timestamp", timestamp);
-
-    chatRef.setValue(map);
-}
-
-// ২. ওয়েব হিস্ট্রি ও ব্লক লগ আপলোড
-public static void uploadWebLog(String date, String url, boolean blocked, String reason) {
-    String deviceId = PrefsHelper.getDeviceId();
-    if (deviceId == null) return;
-
-    DatabaseReference webRef = FirebaseDatabase.getInstance()
-            .getReference("devices")
-            .child(deviceId)
-            .child("webHistory")
-            .child(date)
-            .push();
-
-    Map<String, Object> map = new HashMap<>();
-    map.put("url", url);
-    map.put("blocked", blocked);
-    map.put("reason", reason);
-    map.put("timestamp", System.currentTimeMillis());
-
-    webRef.setValue(map);
 }
