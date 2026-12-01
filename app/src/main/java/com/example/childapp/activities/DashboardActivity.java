@@ -1,5 +1,6 @@
 package com.example.childapp.activities;
 
+import android.Manifest;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -9,7 +10,10 @@ import android.text.format.DateUtils;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
@@ -18,21 +22,24 @@ import com.example.childapp.R;
 import com.example.childapp.services.FirebaseCommandService;
 import com.example.childapp.utils.AppInfoHelper;
 import com.example.childapp.utils.FirebaseHelper;
+import com.example.childapp.utils.LocationTelemetryHelper;
 import com.example.childapp.utils.PermissionHelper;
 import com.example.childapp.utils.PrefsHelper;
 import com.example.childapp.workers.ReportUploadWorker;
 import com.example.childapp.workers.TimeLimitWorker;
 import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import java.util.Locale;
 
-// [4] DashboardActivity: Read-only child status dashboard (2x2 grid)
 public class DashboardActivity extends AppCompatActivity {
 
     private TextView tvDeviceName, tvProtectionBadge, tvProtectionStatus;
     private TextView tvScreenTime, tvBlockedCount, tvNextLockTime, tvLastSync;
+    private MaterialButton btnSosEmergency;
     private PrefsHelper prefsHelper;
+    private FirebaseHelper firebaseHelper;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable uiRunnable = new Runnable() {
@@ -43,12 +50,19 @@ public class DashboardActivity extends AppCompatActivity {
         }
     };
 
+    private final ActivityResultLauncher<String[]> locationPermLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), result -> {
+                FirebaseCommandService.startService(this);
+            });
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_dashboard);
 
         prefsHelper = new PrefsHelper(this);
+        firebaseHelper = new FirebaseHelper(this);
+
         if (!prefsHelper.isDeviceLinked()) {
             startActivity(new Intent(this, LinkDeviceActivity.class));
             finish();
@@ -65,16 +79,55 @@ public class DashboardActivity extends AppCompatActivity {
         tvBlockedCount = findViewById(R.id.tvBlockedCount);
         tvNextLockTime = findViewById(R.id.tvNextLockTime);
         tvLastSync = findViewById(R.id.tvLastSync);
+        btnSosEmergency = findViewById(R.id.btnSosEmergency);
 
-        // Keep foreground service and periodic workers active
+        btnSosEmergency.setOnClickListener(v -> triggerSosEmergency());
+
         FirebaseCommandService.startService(this);
         TimeLimitWorker.schedule(this);
         ReportUploadWorker.schedule(this);
 
-        FirebaseHelper firebaseHelper = new FirebaseHelper(this);
         firebaseHelper.ensureSignedIn(ok -> {
             if (ok) firebaseHelper.updateLastSeen(prefsHelper.getDeviceId());
         });
+
+        // লোকেশন পারমিশন না থাকলে চাওয়া
+        if (!LocationTelemetryHelper.hasLocationPermission(this)) {
+            locationPermLauncher.launch(new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+            });
+        }
+    }
+
+    private void triggerSosEmergency() {
+        btnSosEmergency.setEnabled(false);
+        String deviceId = prefsHelper.getDeviceId();
+        final boolean[] sent = {false};
+
+        if (LocationTelemetryHelper.hasLocationPermission(this)) {
+            LocationTelemetryHelper.fetchCurrentLocation(this, (lat, lng, acc) -> {
+                if (!sent[0]) {
+                    sent[0] = true;
+                    firebaseHelper.uploadLocation(deviceId, lat, lng, acc, AppInfoHelper.getTodayDateKey(), true);
+                    firebaseHelper.sendSosAlert(deviceId, lat, lng, true);
+                    Toast.makeText(this, R.string.msg_sos_sent, Toast.LENGTH_LONG).show();
+                }
+            });
+            // GPS ধরতে দেরি হলে ২.৫ সেকেন্ড পর লোকেশন ছাড়াই SOS পাঠিয়ে দেওয়া
+            uiHandler.postDelayed(() -> {
+                if (!sent[0]) {
+                    sent[0] = true;
+                    firebaseHelper.sendSosAlert(deviceId, 0, 0, false);
+                    Toast.makeText(this, R.string.msg_sos_sent, Toast.LENGTH_LONG).show();
+                }
+            }, 2500L);
+        } else {
+            firebaseHelper.sendSosAlert(deviceId, 0, 0, false);
+            Toast.makeText(this, R.string.msg_sos_sent, Toast.LENGTH_LONG).show();
+        }
+
+        uiHandler.postDelayed(() -> btnSosEmergency.setEnabled(true), 5000L);
     }
 
     @Override
@@ -115,7 +168,6 @@ public class DashboardActivity extends AppCompatActivity {
         long minutes = AppInfoHelper.getTodayTotalUsageMinutes(this);
         prefsHelper.setTodayScreenTimeMin(minutes);
         tvScreenTime.setText(String.format(Locale.getDefault(), "%dh %02dm", minutes / 60, minutes % 60));
-
         tvBlockedCount.setText(String.valueOf(prefsHelper.getBlockedApps().size()));
 
         String sleepStart = prefsHelper.getSleepStart();
