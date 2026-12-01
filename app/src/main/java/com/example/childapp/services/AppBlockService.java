@@ -56,6 +56,8 @@ import java.util.Set;
  * - App Blocklist, Per-App Limit, Multi-Slot Weekly Schedule, Study-to-Earn Bonus
  * - Settings / Uninstall / Play Store Anti-Tamper Guard
  * - "+15 Min" Unlock Request real-time approval listener
+ * - Real-time Web Browser URL Filtering & Safety Guard
+ * - Outgoing Chat (User typed message) capture engine
  */
 public class AppBlockService extends AccessibilityService {
 
@@ -69,6 +71,7 @@ public class AppBlockService extends AccessibilityService {
     public static final String REASON_DAILY_LIMIT = "DAILY_LIMIT";
     public static final String REASON_APP_TIME_LIMIT = "APP_TIME_LIMIT";
     public static final String REASON_TAMPER_GUARD = "TAMPER_GUARD";
+    public static final String REASON_WEB_BLOCKED = "WEB_BLOCKED";
 
     private static final long BLOCK_COOLDOWN_MS = 1000L;
     private static final long USAGE_CHECK_INTERVAL_MS = 30_000L;
@@ -85,6 +88,13 @@ public class AppBlockService extends AccessibilityService {
     private final List<String> multiSchedulesCache = new ArrayList<>();
     private final Map<String, Long> appUsageCache = new HashMap<>();
     private final Set<String> essentialWhitelist = new HashSet<>();
+
+    // Web & Chat Safety Caches
+    private final Set<String> blockedDomainsCache = new HashSet<>();
+    private boolean blockAdultSites = true;
+    private String lastCapturedTypedText = "";
+    private long lastTypedTime = 0L;
+    private String lastBlockedUrl = "";
 
     private String lastBlockedPackage = "";
     private long lastBlockLaunchTime = 0L;
@@ -111,9 +121,11 @@ public class AppBlockService extends AccessibilityService {
         if (info != null) {
             info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                     | AccessibilityEvent.TYPE_WINDOWS_CHANGED
-                    | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
+                    | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                    | AccessibilityEvent.TYPE_VIEW_CLICKED;
             info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC;
-            info.notificationTimeout = 150;
+            info.notificationTimeout = 120;
             setServiceInfo(info);
         }
 
@@ -137,6 +149,9 @@ public class AppBlockService extends AccessibilityService {
         perAppLimitsCache.putAll(prefsHelper.getPerAppLimits());
         multiSchedulesCache.clear();
         multiSchedulesCache.addAll(prefsHelper.getMultiSchedules());
+        blockAdultSites = prefsHelper.isBlockAdultSitesEnabled();
+        blockedDomainsCache.clear();
+        blockedDomainsCache.addAll(prefsHelper.getBlockedDomains());
     }
 
     private void initEssentialWhitelist() {
@@ -169,7 +184,7 @@ public class AppBlockService extends AccessibilityService {
                 blockedAppsCache.addAll(newBlocked);
                 prefsHelper.setBlockedApps(newBlocked);
 
-                // ২. Study Apps (Study-to-Earn Bonus)
+                // ২. Study Apps
                 Set<String> newStudy = parsePackageSet(snapshot.child("studyApps"));
                 studyAppsCache.clear();
                 studyAppsCache.addAll(newStudy);
@@ -190,7 +205,7 @@ public class AppBlockService extends AccessibilityService {
                 perAppLimitsCache.putAll(newLimits);
                 prefsHelper.setPerAppLimits(newLimits);
 
-                // ৪. Multi-Slot Weekly Schedules
+                // ৪. Schedules
                 List<String> newSchedules = new ArrayList<>();
                 DataSnapshot schedSnap = snapshot.child("schedules");
                 for (DataSnapshot c : schedSnap.getChildren()) {
@@ -206,7 +221,7 @@ public class AppBlockService extends AccessibilityService {
                 multiSchedulesCache.addAll(newSchedules);
                 prefsHelper.setMultiSchedules(newSchedules);
 
-                // ৫. Anti-Tamper Flags
+                // ৫. Anti-Tamper
                 DataSnapshot tamperSnap = snapshot.child("antiTamper");
                 if (tamperSnap.exists()) {
                     Boolean gs = tamperSnap.child("guardSettings").getValue(Boolean.class);
@@ -217,7 +232,24 @@ public class AppBlockService extends AccessibilityService {
                     if (al != null) prefsHelper.setAutoLockNewApps(al);
                 }
 
-                // ৬. Global Daily Limit, Sleep Schedule & PIN
+                // ৬. Web Safety
+                DataSnapshot webSnap = snapshot.child("webSafety");
+                if (webSnap.exists()) {
+                    Boolean adult = webSnap.child("blockAdultSites").getValue(Boolean.class);
+                    blockAdultSites = (adult != null) ? adult : true;
+                    prefsHelper.setBlockAdultSitesEnabled(blockAdultSites);
+
+                    Set<String> domains = new HashSet<>();
+                    for (DataSnapshot d : webSnap.child("blockedDomains").getChildren()) {
+                        Object val = d.getValue();
+                        if (val instanceof String) domains.add(((String) val).toLowerCase(Locale.ROOT));
+                    }
+                    blockedDomainsCache.clear();
+                    blockedDomainsCache.addAll(domains);
+                    prefsHelper.setBlockedDomains(domains);
+                }
+
+                // ৭. Limits & PIN
                 Object limitObj = snapshot.child("dailyLimitMin").getValue();
                 prefsHelper.setDailyLimitMin(limitObj instanceof Number ? ((Number) limitObj).intValue() : 0);
 
@@ -313,16 +345,32 @@ public class AppBlockService extends AccessibilityService {
         if (settingsListener == null) attachSettingsListener();
         if (requestListener == null) attachRequestListener();
 
+        int eventType = event.getEventType();
         String packageName = extractForegroundPackage(event);
         if (TextUtils.isEmpty(packageName) || isEssentialPackage(packageName)) {
             return;
+        }
+
+        // ১. আউটগোয়িং চ্যাট ক্যাপচার
+        if (isMessagingApp(packageName)) {
+            handleOutgoingChatCapture(event, packageName);
+            if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED || eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                return;
+            }
+        }
+
+        // ২. ব্রাউজার ইউআরএল ফিল্টারিং
+        if (isBrowserApp(packageName)) {
+            if (checkAndFilterBrowserUrl(packageName)) {
+                return;
+            }
         }
 
         if (prefsHelper.isPinBypassActive(packageName)) {
             return;
         }
 
-        // ১. আগে Anti-Tamper গার্ড চেক (Settings, Uninstall, Play Store)
+        // ৩. Anti-Tamper গার্ড
         if (isTamperScreen(packageName)) {
             long now = System.currentTimeMillis();
             if (now - lastTamperAlertTime > 10_000L) {
@@ -335,8 +383,7 @@ public class AppBlockService extends AccessibilityService {
             return;
         }
 
-        // Content-changed ইভেন্ট শুধু Tamper/Settings স্ক্রিন ধরার জন্য, বাকি অ্যাপ ব্লকিং WindowStateChanged-এ
-        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             return;
         }
 
@@ -346,9 +393,144 @@ public class AppBlockService extends AccessibilityService {
         }
     }
 
-    /**
-     * Settings-এর স্পেসিফিক প্রটেকশন পেজ (App Info/Accessibility/Device Admin/Uninstall) ও Play Store শনাক্ত করা
-     */
+    private boolean checkAndFilterBrowserUrl(String browserPkg) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return false;
+
+        String[] urlBarIds = {
+                "com.android.chrome:id/url_bar",
+                "com.sec.android.app.sbrowser:id/location_bar_edit_text",
+                "com.microsoft.emmx:id/url_bar",
+                "org.mozilla.firefox:id/mozac_browser_toolbar_url_view",
+                "com.opera.browser:id/url_field",
+                "com.brave.browser:id/url_bar"
+        };
+
+        String currentUrl = null;
+        for (String id : urlBarIds) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            if (nodes != null && !nodes.isEmpty()) {
+                AccessibilityNodeInfo urlNode = nodes.get(0);
+                if (urlNode != null && urlNode.getText() != null) {
+                    currentUrl = urlNode.getText().toString().trim().toLowerCase(Locale.ROOT);
+                }
+                if (urlNode != null) urlNode.recycle();
+                break;
+            }
+        }
+        root.recycle();
+
+        if (!TextUtils.isEmpty(currentUrl) && !currentUrl.contains(" ")) {
+            return evaluateAndBlockUrl(browserPkg, currentUrl);
+        }
+        return false;
+    }
+
+    private boolean evaluateAndBlockUrl(String browserPkg, String url) {
+        boolean isBlocked = false;
+        String reason = "";
+
+        for (String domain : blockedDomainsCache) {
+            if (url.contains(domain.toLowerCase(Locale.ROOT))) {
+                isBlocked = true;
+                reason = "BLOCKED_DOMAIN";
+                break;
+            }
+        }
+
+        if (!isBlocked && blockAdultSites) {
+            String[] adultKeywords = {
+                    "xxx", "porn", "xvideos", "xnxx", "adult", "sex", "bet365", "casino", "gambling", "1xbet"
+            };
+            for (String kw : adultKeywords) {
+                if (url.contains(kw)) {
+                    isBlocked = true;
+                    reason = "ADULT_CONTENT";
+                    break;
+                }
+            }
+        }
+
+        if (isBlocked) {
+            lastBlockedUrl = url;
+            blockAppNow(browserPkg, REASON_WEB_BLOCKED);
+
+            String deviceId = prefsHelper.getDeviceId();
+            if (!TextUtils.isEmpty(deviceId)) {
+                String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+                firebaseHelper.uploadWebLog(deviceId, today, url, true, reason);
+                firebaseHelper.sendAlert(deviceId, "WEB_BLOCKED", "ক্ষতিকর সাইট ভিজিটের চেষ্টা ব্লক করা হয়েছে: " + url + " (" + reason + ")");
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private void handleOutgoingChatCapture(AccessibilityEvent event, String packageName) {
+        int eventType = event.getEventType();
+
+        if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            List<CharSequence> texts = event.getText();
+            if (texts != null && !texts.isEmpty()) {
+                CharSequence cs = texts.get(0);
+                if (cs != null) {
+                    String str = cs.toString().trim();
+                    if (!TextUtils.isEmpty(str)) {
+                        lastCapturedTypedText = str;
+                        lastTypedTime = System.currentTimeMillis();
+                    }
+                }
+            }
+        } else if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            long now = System.currentTimeMillis();
+            if (!TextUtils.isEmpty(lastCapturedTypedText) && (now - lastTypedTime < 5000L)) {
+                String messageToSend = lastCapturedTypedText;
+                lastCapturedTypedText = "";
+
+                String deviceId = prefsHelper.getDeviceId();
+                if (!TextUtils.isEmpty(deviceId)) {
+                    String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+                    String appName = AppInfoHelper.getAppName(this, packageName);
+                    if (TextUtils.isEmpty(appName)) {
+                        appName = getCleanMessagingAppName(packageName);
+                    }
+                    firebaseHelper.uploadChatMessage(deviceId, today, appName, packageName, "Child (Self)", messageToSend, "OUTGOING", now);
+                }
+            }
+        }
+    }
+
+    private boolean isBrowserApp(String pkg) {
+        return pkg.equals("com.android.chrome")
+                || pkg.equals("com.sec.android.app.sbrowser")
+                || pkg.equals("com.microsoft.emmx")
+                || pkg.equals("org.mozilla.firefox")
+                || pkg.equals("com.opera.browser")
+                || pkg.equals("com.opera.mini.native")
+                || pkg.equals("com.brave.browser");
+    }
+
+    private boolean isMessagingApp(String pkg) {
+        return pkg.equals("com.whatsapp")
+                || pkg.equals("com.whatsapp.w4b")
+                || pkg.equals("com.facebook.orca")
+                || pkg.equals("org.telegram.messenger")
+                || pkg.equals("com.instagram.android")
+                || pkg.equals("com.google.android.apps.messaging")
+                || pkg.equals("com.samsung.android.messaging")
+                || pkg.equals("com.snapchat.android");
+    }
+
+    private String getCleanMessagingAppName(String pkg) {
+        if (pkg.contains("whatsapp")) return "WhatsApp";
+        if (pkg.contains("orca")) return "Messenger";
+        if (pkg.contains("telegram")) return "Telegram";
+        if (pkg.contains("instagram")) return "Instagram";
+        if (pkg.contains("messaging")) return "SMS";
+        if (pkg.contains("snapchat")) return "Snapchat";
+        return pkg;
+    }
+
     private boolean isTamperScreen(String packageName) {
         if (prefsHelper.isGuardPlayStoreEnabled() && "com.android.vending".equals(packageName)) {
             return true;
@@ -475,7 +657,6 @@ public class AppBlockService extends AccessibilityService {
             appUsageCache.clear();
             appUsageCache.putAll(perApp);
 
-            // Study-to-Earn: প্রতি ২ মিনিট পড়াশোনার অ্যাপে ১ মিনিট বোনাস
             long studyTotal = 0L;
             for (String studyPkg : studyAppsCache) {
                 Long u = appUsageCache.get(studyPkg);
@@ -594,6 +775,12 @@ public class AppBlockService extends AccessibilityService {
                 tvTitle.setText(R.string.block_title_tamper);
                 tvSubtitle.setText(R.string.block_desc_tamper);
                 btnRequestTime.setVisibility(View.GONE);
+            } else if (REASON_WEB_BLOCKED.equals(reason)) {
+                tvTitle.setText("ওয়েবসাইট ব্লক করা হয়েছে 🛡️");
+                tvSubtitle.setText(TextUtils.isEmpty(lastBlockedUrl)
+                        ? "নিরাপত্তাজনিত কারণে এই সাইটটি দেখার অনুমতি নেই।"
+                        : "সুরক্ষার জন্য ব্লক করা হয়েছে: " + lastBlockedUrl);
+                btnRequestTime.setVisibility(View.GONE);
             } else {
                 tvTitle.setText(R.string.block_title_app);
                 tvSubtitle.setText(TextUtils.isEmpty(appName)
@@ -647,7 +834,7 @@ public class AppBlockService extends AccessibilityService {
                             }
                             tvPinError.setVisibility(View.VISIBLE);
                             ObjectAnimator.ofFloat(pinDotsContainer, "translationX",
-                                    0f, 25f, -25f, 25f, -25f, 15f, -15f, 6f, -6f, 0f)
+                                            0f, 25f, -25f, 25f, -25f, 15f, -15f, 6f, -6f, 0f)
                                     .setDuration(450).start();
                             mainHandler.postDelayed(() -> {
                                 enteredPin.setLength(0);
