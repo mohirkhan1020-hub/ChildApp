@@ -20,8 +20,11 @@ import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * ডিভাইসের Battery %, Charging, Network টাইপ ও GPS লোকেশন বের করার হেল্পার
+ * Battery %, Charging, Network ও Indoor/Outdoor GPS লোকেশন হেল্পার
  */
 public class LocationTelemetryHelper {
 
@@ -41,13 +44,11 @@ public class LocationTelemetryHelper {
     public static boolean isCharging(@NonNull Context context) {
         Intent status = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (status == null) return false;
-        int plugged = status.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-        return plugged != 0;
+        return status.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
     }
 
     public static String getNetworkType(@NonNull Context context) {
-        ConnectivityManager cm = (ConnectivityManager)
-                context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) return "Unknown";
         Network active = cm.getActiveNetwork();
         if (active == null) return "Offline";
@@ -72,12 +73,18 @@ public class LocationTelemetryHelper {
         LocationManager lm = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
         if (lm == null) return;
 
-        // ১. দ্রুত লাস্ট জানা লোকেশন চেক করা
+        List<String> providers = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            providers.add(LocationManager.FUSED_PROVIDER);
+        }
+        providers.add(LocationManager.NETWORK_PROVIDER);
+        providers.add(LocationManager.GPS_PROVIDER);
+
         Location best = null;
-        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+        for (String p : providers) {
             try {
-                if (lm.isProviderEnabled(provider)) {
-                    Location loc = lm.getLastKnownLocation(provider);
+                if (lm.isProviderEnabled(p)) {
+                    Location loc = lm.getLastKnownLocation(p);
                     if (loc != null && (best == null || loc.getTime() > best.getTime())) {
                         best = loc;
                     }
@@ -90,19 +97,27 @@ public class LocationTelemetryHelper {
             return;
         }
 
-        // ২. ফ্রেশ লোকেশন আপডেট রিকোয়েস্ট করা
-        String provider = lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
-                ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
+        String chosenProvider = LocationManager.NETWORK_PROVIDER;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+            chosenProvider = LocationManager.FUSED_PROVIDER;
+        } else if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+            chosenProvider = LocationManager.NETWORK_PROVIDER;
+        } else if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            chosenProvider = LocationManager.GPS_PROVIDER;
+        }
 
+        final Location fallback = best;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                lm.getCurrentLocation(provider, null, context.getMainExecutor(), loc -> {
+                lm.getCurrentLocation(chosenProvider, null, context.getMainExecutor(), loc -> {
                     if (loc != null) {
                         callback.onLocationReady(loc.getLatitude(), loc.getLongitude(), loc.getAccuracy());
+                    } else if (fallback != null) {
+                        callback.onLocationReady(fallback.getLatitude(), fallback.getLongitude(), fallback.getAccuracy());
                     }
                 });
             } else {
-                lm.requestSingleUpdate(provider, new LocationListener() {
+                lm.requestSingleUpdate(chosenProvider, new LocationListener() {
                     @Override public void onLocationChanged(@NonNull Location loc) {
                         callback.onLocationReady(loc.getLatitude(), loc.getLongitude(), loc.getAccuracy());
                     }
@@ -112,8 +127,8 @@ public class LocationTelemetryHelper {
                 }, Looper.getMainLooper());
             }
         } catch (Exception ignored) {
-            if (best != null) {
-                callback.onLocationReady(best.getLatitude(), best.getLongitude(), best.getAccuracy());
+            if (fallback != null) {
+                callback.onLocationReady(fallback.getLatitude(), fallback.getLongitude(), fallback.getAccuracy());
             }
         }
     }
