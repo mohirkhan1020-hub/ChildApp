@@ -32,7 +32,7 @@ import java.util.Set;
 
 /**
  * AccessibilityService:
- * ১. Firebase থেকে blockedApps লিস্ট পড়ে অ্যাপ ব্লক করে
+ * ১. Firebase থেকে blockedApps লিস্ট পড়ে অ্যাপ ব্লক করে (List ও Map দুটো ফরম্যাটই সাপোর্ট করে)
  * ২. স্ক্রিন টাইম শিডিউল (sleepStart - sleepEnd) অনুযায়ী সব অ্যাপ ব্লক করে
  * ৩. UsageStatsManager দিয়ে প্রতিদিনের টাইম লিমিট এনফোর্স করে
  * ৪. সঠিক PIN দিলে ৫ মিনিট সাময়িক বাইপাস দেয়
@@ -89,7 +89,9 @@ public class AppBlockService extends AccessibilityService {
         blockedAppsCache.addAll(prefsHelper.getBlockedApps());
 
         firebaseHelper.ensureSignedIn(ok -> {
-            if (ok) attachSettingsListener();
+            if (ok) {
+                attachSettingsListener();
+            }
         });
     }
 
@@ -121,14 +123,17 @@ public class AppBlockService extends AccessibilityService {
                 DataSnapshot blockedSnap = snapshot.child("blockedApps");
                 if (blockedSnap.exists()) {
                     for (DataSnapshot child : blockedSnap.getChildren()) {
-                        String pkg = child.getKey();
-                        Boolean isBlocked = child.getValue(Boolean.class);
-                        if (pkg != null && Boolean.TRUE.equals(isBlocked)) {
-                            newBlocked.add(FirebaseHelper.unsanitizePackageKey(pkg));
-                        } else if (child.getValue() instanceof String) {
-                            String strPkg = child.getValue(String.class);
+                        // ক্র্যাশ এড়াতে আগে Object হিসেবে পড়া (String List বা Boolean Map দুটোই কাজ করবে)
+                        Object val = child.getValue();
+                        if (val instanceof String) {
+                            String strPkg = ((String) val).trim();
                             if (!TextUtils.isEmpty(strPkg)) {
                                 newBlocked.add(strPkg);
+                            }
+                        } else if (val instanceof Boolean && Boolean.TRUE.equals(val)) {
+                            String key = child.getKey();
+                            if (!TextUtils.isEmpty(key)) {
+                                newBlocked.add(FirebaseHelper.unsanitizePackageKey(key));
                             }
                         }
                     }
@@ -137,20 +142,25 @@ public class AppBlockService extends AccessibilityService {
                 blockedAppsCache.addAll(newBlocked);
                 prefsHelper.setBlockedApps(newBlocked);
 
-                Integer limit = snapshot.child("dailyLimitMin").getValue(Integer.class);
-                prefsHelper.setDailyLimitMin(limit != null ? limit : 0);
+                // dailyLimitMin নিরাপদভাবে পড়া
+                Object limitObj = snapshot.child("dailyLimitMin").getValue();
+                int limit = (limitObj instanceof Number) ? ((Number) limitObj).intValue() : 0;
+                prefsHelper.setDailyLimitMin(limit);
 
-                String sleepStart = snapshot.child("sleepStart").getValue(String.class);
-                String sleepEnd = snapshot.child("sleepEnd").getValue(String.class);
-                prefsHelper.setSleepStart(sleepStart != null ? sleepStart : "");
-                prefsHelper.setSleepEnd(sleepEnd != null ? sleepEnd : "");
+                // sleepStart ও sleepEnd নিরাপদভাবে পড়া
+                Object startObj = snapshot.child("sleepStart").getValue();
+                Object endObj = snapshot.child("sleepEnd").getValue();
+                prefsHelper.setSleepStart(startObj != null ? startObj.toString() : "");
+                prefsHelper.setSleepEnd(endObj != null ? endObj.toString() : "");
 
-                String pin = snapshot.child("pin").getValue(String.class);
-                if (!TextUtils.isEmpty(pin)) {
-                    prefsHelper.setParentPin(pin);
+                // PIN নিরাপদভাবে পড়া
+                Object pinObj = snapshot.child("pin").getValue();
+                if (pinObj != null && !TextUtils.isEmpty(pinObj.toString())) {
+                    prefsHelper.setParentPin(pinObj.toString());
                 }
 
                 prefsHelper.setLastSyncTime(System.currentTimeMillis());
+                Log.d(TAG, "Settings synced! Blocked apps count: " + newBlocked.size());
             }
 
             @Override
