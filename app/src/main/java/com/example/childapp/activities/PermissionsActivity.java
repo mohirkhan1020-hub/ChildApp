@@ -119,3 +119,27 @@ public class PermissionsActivity extends AppCompatActivity {
         btnContinue.setEnabled(acc && usage && admin && notif);
     }
 }
+// PermissionsActivity.java এর ভেতর নোটিফিকেশন লিসেনার পারমিশন চেক:
+
+private boolean isNotificationServiceEnabled() {
+    String pkgName = getPackageName();
+    final String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+    if (!TextUtils.isEmpty(flat)) {
+        final String[] names = flat.split(":");
+        for (String name : names) {
+            final ComponentName cn = ComponentName.unflattenFromString(name);
+            if (cn != null && TextUtils.equals(pkgName, cn.getPackageName())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// পারমিশন চাওয়ার বাটনে:
+private void requestNotificationListenerPermission() {
+    if (!isNotificationServiceEnabled()) {
+        Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+        startActivity(intent);
+    }
+}
