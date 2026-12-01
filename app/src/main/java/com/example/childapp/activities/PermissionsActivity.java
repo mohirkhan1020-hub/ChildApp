@@ -2,11 +2,13 @@ package com.example.childapp.activities;
 
 import android.Manifest;
 import android.app.admin.DevicePolicyManager;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.widget.ImageView;
 import android.widget.Toast;
 
@@ -21,7 +23,6 @@ import com.example.childapp.utils.PrefsHelper;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 
-// [2] PermissionsActivity: 4 cards (Accessibility, Usage, Device Admin, Notification)
 public class PermissionsActivity extends AppCompatActivity {
 
     private ImageView ivStatusAccessibility, ivStatusUsageAccess, ivStatusDeviceAdmin, ivStatusNotification;
@@ -85,7 +86,10 @@ public class PermissionsActivity extends AppCompatActivity {
         });
 
         cardNotification.setOnClickListener(v -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !PermissionHelper.hasNotificationPermission(this)) {
+            // যদি নোটিফিকেশন লিসেনার অন না থাকে, তবে লিসেনার সেটিংস ওপেন করবে
+            if (!isNotificationListenerEnabled()) {
+                requestNotificationListenerPermission();
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !PermissionHelper.hasNotificationPermission(this)) {
                 notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
             } else {
                 Toast.makeText(this, R.string.perm_already_granted, Toast.LENGTH_SHORT).show();
@@ -109,7 +113,7 @@ public class PermissionsActivity extends AppCompatActivity {
         boolean acc = PermissionHelper.isAccessibilityServiceEnabled(this);
         boolean usage = PermissionHelper.hasUsageStatsPermission(this);
         boolean admin = PermissionHelper.isDeviceAdminActive(this);
-        boolean notif = PermissionHelper.hasNotificationPermission(this);
+        boolean notif = PermissionHelper.hasNotificationPermission(this) && isNotificationListenerEnabled();
 
         ivStatusAccessibility.setImageResource(acc ? R.drawable.ic_check_circle : R.drawable.ic_cancel_circle);
         ivStatusUsageAccess.setImageResource(usage ? R.drawable.ic_check_circle : R.drawable.ic_cancel_circle);
@@ -118,27 +122,24 @@ public class PermissionsActivity extends AppCompatActivity {
 
         btnContinue.setEnabled(acc && usage && admin && notif);
     }
-}
-// PermissionsActivity.java এর ভেতর নোটিফিকেশন লিসেনার পারমিশন চেক:
 
-private boolean isNotificationServiceEnabled() {
-    String pkgName = getPackageName();
-    final String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
-    if (!TextUtils.isEmpty(flat)) {
-        final String[] names = flat.split(":");
-        for (String name : names) {
-            final ComponentName cn = ComponentName.unflattenFromString(name);
-            if (cn != null && TextUtils.equals(pkgName, cn.getPackageName())) {
-                return true;
+    private boolean isNotificationListenerEnabled() {
+        String pkgName = getPackageName();
+        final String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+        if (!TextUtils.isEmpty(flat)) {
+            final String[] names = flat.split(":");
+            for (String name : names) {
+                final ComponentName cn = ComponentName.unflattenFromString(name);
+                if (cn != null && TextUtils.equals(pkgName, cn.getPackageName())) {
+                    return true;
+                }
             }
         }
+        return false;
     }
-    return false;
-}
 
-// পারমিশন চাওয়ার বাটনে:
-private void requestNotificationListenerPermission() {
-    if (!isNotificationServiceEnabled()) {
+    private void requestNotificationListenerPermission() {
+        Toast.makeText(this, "Please enable notification access for Child Guard", Toast.LENGTH_LONG).show();
         Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
         startActivity(intent);
     }
