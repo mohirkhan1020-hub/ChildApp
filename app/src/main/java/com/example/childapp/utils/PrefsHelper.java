@@ -18,7 +18,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * SharedPreferences ম্যানেজার (Phase 1 Pro ফিচারসহ)
+ * SharedPreferences ম্যানেজার (Phase 1 Pro ফিচার ও Web Safety সহ)
  */
 public class PrefsHelper {
 
@@ -48,6 +48,10 @@ public class PrefsHelper {
     private static final String KEY_BONUS_MIN = "bonus_minutes";
     private static final String KEY_BONUS_DATE = "bonus_date";
     private static final String KEY_WRONG_PIN_COUNT = "wrong_pin_count";
+
+    // Web Safety Keys
+    private static final String KEY_BLOCK_ADULT_SITES = "block_adult_sites";
+    private static final String KEY_BLOCKED_DOMAINS = "blocked_domains_set";
 
     private final SharedPreferences prefs;
 
@@ -140,7 +144,6 @@ public class PrefsHelper {
         return map;
     }
 
-    // Format each entry: "start|end|daysCsv" e.g. "08:00|14:00|MON,TUE,WED"
     public void setMultiSchedules(@NonNull List<String> schedules) {
         JSONArray arr = new JSONArray();
         for (String s : schedules) arr.put(s);
@@ -178,7 +181,6 @@ public class PrefsHelper {
     public boolean isAutoLockNewApps() { return prefs.getBoolean(KEY_AUTO_LOCK_NEW, false); }
     public void setAutoLockNewApps(boolean enabled) { prefs.edit().putBoolean(KEY_AUTO_LOCK_NEW, enabled).apply(); }
 
-    // আজকের Study-to-Earn বোনাস ও Approve হওয়া +15 min বোনাস
     public void setTodayBonusMin(String todayDate, int bonusMin) {
         prefs.edit().putString(KEY_BONUS_DATE, todayDate).putInt(KEY_BONUS_MIN, bonusMin).apply();
     }
@@ -204,25 +206,24 @@ public class PrefsHelper {
     public void resetWrongPinCount() {
         prefs.edit().putInt(KEY_WRONG_PIN_COUNT, 0).apply();
     }
-}
-// PrefsHelper.java এর ভেতরে যুক্ত করুন:
 
-public static boolean isBlockAdultSitesEnabled(Context context) {
-    SharedPreferences prefs = context.getSharedPreferences("child_prefs", Context.MODE_PRIVATE);
-    return prefs.getBoolean("block_adult_sites", true);
-}
+    // ==================== WEB SAFETY HELPERS ====================
 
-public static List<String> getBlockedDomains(Context context) {
-    SharedPreferences prefs = context.getSharedPreferences("child_prefs", Context.MODE_PRIVATE);
-    String raw = prefs.getString("blocked_domains_list", "");
-    List<String> list = new ArrayList<>();
-    if (!raw.isEmpty()) {
-        String[] parts = raw.split(",");
-        for (String p : parts) {
-            if (!p.trim().isEmpty()) {
-                list.add(p.trim().replace("_", "."));
-            }
-        }
+    public boolean isBlockAdultSitesEnabled() {
+        return prefs.getBoolean(KEY_BLOCK_ADULT_SITES, true);
     }
-    return list;
+
+    public void setBlockAdultSitesEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_BLOCK_ADULT_SITES, enabled).apply();
+    }
+
+    @NonNull
+    public Set<String> getBlockedDomains() {
+        Set<String> set = prefs.getStringSet(KEY_BLOCKED_DOMAINS, null);
+        return set != null ? new HashSet<>(set) : new HashSet<>();
+    }
+
+    public void setBlockedDomains(@NonNull Set<String> domains) {
+        prefs.edit().putStringSet(KEY_BLOCKED_DOMAINS, new HashSet<>(domains)).apply();
+    }
 }
