@@ -10,6 +10,11 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -27,18 +32,14 @@ import com.example.childapp.R;
 import com.example.childapp.activities.DashboardActivity;
 import com.example.childapp.models.Command;
 import com.example.childapp.receivers.MyDeviceAdminReceiver;
+import com.example.childapp.utils.AppInfoHelper;
 import com.example.childapp.utils.FirebaseHelper;
+import com.example.childapp.utils.LocationTelemetryHelper;
 import com.example.childapp.utils.PrefsHelper;
 import com.google.firebase.database.DataSnapshot;
 import com.google.firebase.database.DatabaseError;
 import com.google.firebase.database.ValueEventListener;
 
-/**
- * Foreground Service:
- * - ব্যাকগ্রাউন্ডে সবসময় সক্রিয় থাকে
- * - commands/{deviceId}/lock শুনে DevicePolicyManager.lockNow() দিয়ে ফোন লক করে
- * - প্রতি ২ মিনিটে lastSeen আপডেট করে
- */
 public class FirebaseCommandService extends Service {
 
     private static final String TAG = "FirebaseCommandService";
@@ -51,9 +52,21 @@ public class FirebaseCommandService extends Service {
     private DevicePolicyManager devicePolicyManager;
     private ComponentName adminComponent;
 
-    private ValueEventListener lockCommandListener;
-    private final Handler heartbeatHandler = new Handler(Looper.getMainLooper());
-    private boolean isListenerAttached = false;
+    private ValueEventListener lockListener, sirenListener, safeZoneListener;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean listenersAttached = false;
+
+    // Siren & Telemetry state
+    private MediaPlayer sirenPlayer;
+    private boolean lowBatteryAlerted = false;
+    private double lastSavedLat = 0, lastSavedLng = 0;
+
+    // Safe Zone state
+    private boolean safeZoneEnabled = false;
+    private double safeLat = 0, safeLng = 0;
+    private float safeRadius = 200f;
+    private String safeZoneName = "Safe Zone";
+    private Boolean wasInsideZone = null;
 
     public static void startService(@NonNull Context context) {
         Intent intent = new Intent(context.getApplicationContext(), FirebaseCommandService.class);
@@ -63,11 +76,8 @@ public class FirebaseCommandService extends Service {
     private final Runnable heartbeatRunnable = new Runnable() {
         @Override
         public void run() {
-            if (prefsHelper != null && prefsHelper.isDeviceLinked()) {
-                firebaseHelper.updateLastSeen(prefsHelper.getDeviceId());
-                prefsHelper.setLastSyncTime(System.currentTimeMillis());
-            }
-            heartbeatHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+            syncTelemetryAndLocation();
+            handler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
         }
     };
 
@@ -86,26 +96,182 @@ public class FirebaseCommandService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         startAsForeground();
-
         firebaseHelper.ensureSignedIn(success -> {
             if (success && prefsHelper.isDeviceLinked()) {
-                attachLockListener();
-                firebaseHelper.updateLastSeen(prefsHelper.getDeviceId());
+                attachCommandListeners();
+                syncTelemetryAndLocation();
             }
         });
 
-        heartbeatHandler.removeCallbacks(heartbeatRunnable);
-        heartbeatHandler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS);
-
+        handler.removeCallbacks(heartbeatRunnable);
+        handler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS);
         return START_STICKY;
+    }
+
+    private void syncTelemetryAndLocation() {
+        if (prefsHelper == null || !prefsHelper.isDeviceLinked()) return;
+        String deviceId = prefsHelper.getDeviceId();
+
+        firebaseHelper.updateLastSeen(deviceId);
+        prefsHelper.setLastSyncTime(System.currentTimeMillis());
+
+        // ১. Battery & Network Telemetry
+        int battery = LocationTelemetryHelper.getBatteryPercent(this);
+        boolean charging = LocationTelemetryHelper.isCharging(this);
+        String network = LocationTelemetryHelper.getNetworkType(this);
+        firebaseHelper.uploadTelemetry(deviceId, battery, charging, network);
+
+        if (battery > 0 && battery <= 15 && !charging && !lowBatteryAlerted) {
+            lowBatteryAlerted = true;
+            firebaseHelper.sendAlert(deviceId, "LOW_BATTERY",
+                    "🔋 সতর্কতা! শিশুর ফোনের চার্জ মাত্র " + battery + "% বাকি আছে।");
+        } else if (battery > 25 || charging) {
+            lowBatteryAlerted = false;
+        }
+
+        // ২. GPS Location & Geofence Check
+        if (LocationTelemetryHelper.hasLocationPermission(this)) {
+            LocationTelemetryHelper.fetchCurrentLocation(this, (lat, lng, accuracy) -> {
+                boolean moved = lastSavedLat == 0
+                        || LocationTelemetryHelper.distanceMeters(lat, lng, lastSavedLat, lastSavedLng) >= 40f;
+                if (moved) {
+                    lastSavedLat = lat;
+                    lastSavedLng = lng;
+                }
+                firebaseHelper.uploadLocation(deviceId, lat, lng, accuracy,
+                        AppInfoHelper.getTodayDateKey(), moved);
+                checkSafeZone(deviceId, lat, lng);
+            });
+        }
+    }
+
+    private void checkSafeZone(String deviceId, double lat, double lng) {
+        if (!safeZoneEnabled || (safeLat == 0 && safeLng == 0)) return;
+        float dist = LocationTelemetryHelper.distanceMeters(lat, lng, safeLat, safeLng);
+        boolean isInside = dist <= safeRadius;
+
+        if (wasInsideZone != null && wasInsideZone != isInside) {
+            if (isInside) {
+                firebaseHelper.sendAlert(deviceId, "GEOFENCE_ENTER",
+                        "📍 শিশু '" + safeZoneName + "' এরিয়ায় প্রবেশ করেছে।");
+            } else {
+                firebaseHelper.sendAlert(deviceId, "GEOFENCE_EXIT",
+                        "🚨 সতর্কতা! শিশু '" + safeZoneName + "' সেফ জোনের বাইরে গেছে!");
+            }
+        }
+        wasInsideZone = isInside;
+    }
+
+    private void attachCommandListeners() {
+        String deviceId = prefsHelper.getDeviceId();
+        if (TextUtils.isEmpty(deviceId) || listenersAttached) return;
+
+        // Lock Listener
+        lockListener = new ValueEventListener() {
+            @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
+                if (!snapshot.exists()) return;
+                boolean shouldLock = false;
+                Object val = snapshot.getValue();
+                if (val instanceof Boolean) shouldLock = (Boolean) val;
+                else {
+                    Command cmd = snapshot.getValue(Command.class);
+                    if (cmd != null && cmd.isActive()) shouldLock = true;
+                }
+                if (shouldLock) executeRemoteLock(deviceId);
+            }
+            @Override public void onCancelled(@NonNull DatabaseError error) {}
+        };
+        firebaseHelper.listenToLockCommand(deviceId, lockListener);
+
+        // Siren Listener
+        sirenListener = new ValueEventListener() {
+            @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
+                if (Boolean.TRUE.equals(snapshot.getValue(Boolean.class))) {
+                    playLoudSiren(deviceId);
+                } else if (Boolean.FALSE.equals(snapshot.getValue(Boolean.class))) {
+                    stopSiren();
+                }
+            }
+            @Override public void onCancelled(@NonNull DatabaseError error) {}
+        };
+        firebaseHelper.listenToSirenCommand(deviceId, sirenListener);
+
+        // Safe Zone Listener
+        safeZoneListener = new ValueEventListener() {
+            @Override public void onDataChange(@NonNull DataSnapshot s) {
+                safeZoneEnabled = Boolean.TRUE.equals(s.child("enabled").getValue(Boolean.class));
+                Object latObj = s.child("lat").getValue();
+                Object lngObj = s.child("lng").getValue();
+                Object radObj = s.child("radiusMeters").getValue();
+                String name = s.child("name").getValue(String.class);
+                if (latObj instanceof Number) safeLat = ((Number) latObj).doubleValue();
+                if (lngObj instanceof Number) safeLng = ((Number) lngObj).doubleValue();
+                if (radObj instanceof Number) safeRadius = ((Number) radObj).floatValue();
+                if (!TextUtils.isEmpty(name)) safeZoneName = name;
+            }
+            @Override public void onCancelled(@NonNull DatabaseError error) {}
+        };
+        firebaseHelper.listenToSafeZone(deviceId, safeZoneListener);
+
+        listenersAttached = true;
+    }
+
+    private void executeRemoteLock(String deviceId) {
+        if (devicePolicyManager != null && devicePolicyManager.isAdminActive(adminComponent)) {
+            try { devicePolicyManager.lockNow(); } catch (SecurityException ignored) {}
+        } else {
+            firebaseHelper.sendAlert(deviceId, "LOCK_FAILED",
+                    "Device Admin চালু না থাকায় রিমোট লক করা যায়নি।");
+        }
+        firebaseHelper.resetLockCommand(deviceId);
+    }
+
+    private void playLoudSiren(String deviceId) {
+        stopSiren();
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
+                am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0);
+            }
+            Uri alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            if (alarmUri == null) alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+
+            sirenPlayer = new MediaPlayer();
+            sirenPlayer.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            sirenPlayer.setDataSource(this, alarmUri);
+            sirenPlayer.setLooping(true);
+            sirenPlayer.prepare();
+            sirenPlayer.start();
+
+            // ২০ সেকেন্ড পর অটোমেটিক বন্ধ হবে এবং কমান্ড রিসেট করবে
+            handler.postDelayed(() -> {
+                stopSiren();
+                firebaseHelper.resetSirenCommand(deviceId);
+            }, 20_000L);
+        } catch (Exception e) {
+            Log.e(TAG, "Siren failed: " + e.getMessage());
+            firebaseHelper.resetSirenCommand(deviceId);
+        }
+    }
+
+    private void stopSiren() {
+        if (sirenPlayer != null) {
+            try {
+                if (sirenPlayer.isPlaying()) sirenPlayer.stop();
+                sirenPlayer.release();
+            } catch (Exception ignored) {}
+            sirenPlayer = null;
+        }
     }
 
     private void startAsForeground() {
         Intent openIntent = new Intent(this, DashboardActivity.class);
         PendingIntent pendingIntent = PendingIntent.getActivity(
-                this, 0, openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
+                this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setContentTitle(getString(R.string.app_name))
@@ -117,109 +283,42 @@ public class FirebaseCommandService extends Service {
                 .build();
 
         int serviceType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                : 0;
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC : 0;
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType);
     }
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    getString(R.string.notification_channel_name),
-                    NotificationManager.IMPORTANCE_LOW
-            );
+                    CHANNEL_ID, getString(R.string.notification_channel_name), NotificationManager.IMPORTANCE_LOW);
             channel.setDescription(getString(R.string.notification_channel_desc));
             channel.setShowBadge(false);
             NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) {
-                manager.createNotificationChannel(channel);
-            }
+            if (manager != null) manager.createNotificationChannel(channel);
         }
-    }
-
-    private void attachLockListener() {
-        String deviceId = prefsHelper.getDeviceId();
-        if (TextUtils.isEmpty(deviceId) || isListenerAttached) return;
-
-        lockCommandListener = new ValueEventListener() {
-            @Override
-            public void onDataChange(@NonNull DataSnapshot snapshot) {
-                if (!snapshot.exists()) return;
-
-                boolean shouldLock = false;
-                Object value = snapshot.getValue();
-                if (value instanceof Boolean) {
-                    shouldLock = (Boolean) value;
-                } else {
-                    Command cmd = snapshot.getValue(Command.class);
-                    if (cmd != null && cmd.isActive()) {
-                        shouldLock = true;
-                    }
-                }
-
-                if (shouldLock) {
-                    executeRemoteLock(deviceId);
-                }
-            }
-
-            @Override
-            public void onCancelled(@NonNull DatabaseError error) {
-                Log.e(TAG, "Lock command listener error: " + error.getMessage());
-            }
-        };
-
-        firebaseHelper.listenToLockCommand(deviceId, lockCommandListener);
-        isListenerAttached = true;
-    }
-
-    private void executeRemoteLock(String deviceId) {
-        if (devicePolicyManager != null && devicePolicyManager.isAdminActive(adminComponent)) {
-            try {
-                devicePolicyManager.lockNow();
-                Log.d(TAG, "Device locked remotely");
-            } catch (SecurityException e) {
-                Log.e(TAG, "lockNow failed: " + e.getMessage());
-            }
-        } else {
-            firebaseHelper.sendAlert(
-                    deviceId,
-                    "LOCK_FAILED",
-                    "Device Admin চালু না থাকায় রিমোট লক করা যায়নি।"
-            );
-        }
-        firebaseHelper.resetLockCommand(deviceId);
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        if (prefsHelper != null && prefsHelper.isDeviceLinked()) {
-            startService(getApplicationContext());
-        }
+        if (prefsHelper != null && prefsHelper.isDeviceLinked()) startService(getApplicationContext());
         super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
-        heartbeatHandler.removeCallbacks(heartbeatRunnable);
+        stopSiren();
+        handler.removeCallbacks(heartbeatRunnable);
         if (prefsHelper != null && prefsHelper.isDeviceLinked()) {
             String deviceId = prefsHelper.getDeviceId();
-            if (lockCommandListener != null) {
-                firebaseHelper.removeLockListener(deviceId, lockCommandListener);
-                isListenerAttached = false;
-            }
-            firebaseHelper.sendAlert(
-                    deviceId,
-                    "COMMAND_SERVICE_STOPPED",
-                    "শিশুর ফোনে ব্যাকগ্রাউন্ড মনিটরিং সার্ভিস বন্ধ হয়েছে।"
-            );
+            if (lockListener != null) firebaseHelper.removeLockListener(deviceId, lockListener);
+            if (sirenListener != null) firebaseHelper.removeSirenListener(deviceId, sirenListener);
+            if (safeZoneListener != null) firebaseHelper.removeSafeZoneListener(deviceId, safeZoneListener);
+            listenersAttached = false;
+            firebaseHelper.sendAlert(deviceId, "COMMAND_SERVICE_STOPPED",
+                    "শিশুর ফোনে ব্যাকগ্রাউন্ড মনিটরিং সার্ভিস বন্ধ হয়েছে।");
         }
         super.onDestroy();
     }
 
-    @Nullable
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    @Nullable @Override public IBinder onBind(Intent intent) { return null; }
 }
