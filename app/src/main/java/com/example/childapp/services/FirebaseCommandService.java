@@ -19,6 +19,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.ContactsContract;
 import android.text.TextUtils;
 import android.util.Log;
 
@@ -33,6 +34,7 @@ import com.example.childapp.activities.DashboardActivity;
 import com.example.childapp.models.Command;
 import com.example.childapp.receivers.MyDeviceAdminReceiver;
 import com.example.childapp.utils.AppInfoHelper;
+import com.example.childapp.utils.ContactObserver;
 import com.example.childapp.utils.FirebaseHelper;
 import com.example.childapp.utils.LocationTelemetryHelper;
 import com.example.childapp.utils.PrefsHelper;
@@ -51,17 +53,16 @@ public class FirebaseCommandService extends Service {
     private FirebaseHelper firebaseHelper;
     private DevicePolicyManager devicePolicyManager;
     private ComponentName adminComponent;
+    private ContactObserver contactObserver;
 
     private ValueEventListener lockListener, sirenListener, safeZoneListener;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean listenersAttached = false;
 
-    // Siren & Telemetry state
     private MediaPlayer sirenPlayer;
     private boolean lowBatteryAlerted = false;
     private double lastSavedLat = 0, lastSavedLng = 0;
 
-    // Safe Zone state
     private boolean safeZoneEnabled = false;
     private double safeLat = 0, safeLng = 0;
     private float safeRadius = 200f;
@@ -91,6 +92,13 @@ public class FirebaseCommandService extends Service {
 
         createNotificationChannel();
         startAsForeground();
+
+        // কন্টাক্ট সেভ ডিটেকশন ওয়াচডগ রেজিস্টার
+        try {
+            contactObserver = new ContactObserver(this, handler);
+            getContentResolver().registerContentObserver(
+                    ContactsContract.Contacts.CONTENT_URI, true, contactObserver);
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -115,7 +123,6 @@ public class FirebaseCommandService extends Service {
         firebaseHelper.updateLastSeen(deviceId);
         prefsHelper.setLastSyncTime(System.currentTimeMillis());
 
-        // ১. Battery & Network Telemetry
         int battery = LocationTelemetryHelper.getBatteryPercent(this);
         boolean charging = LocationTelemetryHelper.isCharging(this);
         String network = LocationTelemetryHelper.getNetworkType(this);
@@ -129,7 +136,6 @@ public class FirebaseCommandService extends Service {
             lowBatteryAlerted = false;
         }
 
-        // ২. GPS Location & Geofence Check
         if (LocationTelemetryHelper.hasLocationPermission(this)) {
             LocationTelemetryHelper.fetchCurrentLocation(this, (lat, lng, accuracy) -> {
                 boolean moved = lastSavedLat == 0
@@ -166,7 +172,6 @@ public class FirebaseCommandService extends Service {
         String deviceId = prefsHelper.getDeviceId();
         if (TextUtils.isEmpty(deviceId) || listenersAttached) return;
 
-        // Lock Listener
         lockListener = new ValueEventListener() {
             @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
                 if (!snapshot.exists()) return;
@@ -183,7 +188,6 @@ public class FirebaseCommandService extends Service {
         };
         firebaseHelper.listenToLockCommand(deviceId, lockListener);
 
-        // Siren Listener
         sirenListener = new ValueEventListener() {
             @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
                 if (Boolean.TRUE.equals(snapshot.getValue(Boolean.class))) {
@@ -196,7 +200,6 @@ public class FirebaseCommandService extends Service {
         };
         firebaseHelper.listenToSirenCommand(deviceId, sirenListener);
 
-        // Safe Zone Listener
         safeZoneListener = new ValueEventListener() {
             @Override public void onDataChange(@NonNull DataSnapshot s) {
                 safeZoneEnabled = Boolean.TRUE.equals(s.child("enabled").getValue(Boolean.class));
@@ -247,7 +250,6 @@ public class FirebaseCommandService extends Service {
             sirenPlayer.prepare();
             sirenPlayer.start();
 
-            // ২০ সেকেন্ড পর অটোমেটিক বন্ধ হবে এবং কমান্ড রিসেট করবে
             handler.postDelayed(() -> {
                 stopSiren();
                 firebaseHelper.resetSirenCommand(deviceId);
@@ -308,14 +310,19 @@ public class FirebaseCommandService extends Service {
     public void onDestroy() {
         stopSiren();
         handler.removeCallbacks(heartbeatRunnable);
+
+        if (contactObserver != null) {
+            try {
+                getContentResolver().unregisterContentObserver(contactObserver);
+            } catch (Exception ignored) {}
+        }
+
         if (prefsHelper != null && prefsHelper.isDeviceLinked()) {
             String deviceId = prefsHelper.getDeviceId();
             if (lockListener != null) firebaseHelper.removeLockListener(deviceId, lockListener);
             if (sirenListener != null) firebaseHelper.removeSirenListener(deviceId, sirenListener);
             if (safeZoneListener != null) firebaseHelper.removeSafeZoneListener(deviceId, safeZoneListener);
             listenersAttached = false;
-            firebaseHelper.sendAlert(deviceId, "COMMAND_SERVICE_STOPPED",
-                    "শিশুর ফোনে ব্যাকগ্রাউন্ড মনিটরিং সার্ভিস বন্ধ হয়েছে।");
         }
         super.onDestroy();
     }
