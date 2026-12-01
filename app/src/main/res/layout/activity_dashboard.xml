@@ -21,7 +21,7 @@
         android:layout_width="0dp"
         android:layout_height="0dp"
         android:fillViewport="true"
-        app:layout_constraintBottom_toTopOf="@id/tvLastSync"
+        app:layout_constraintBottom_toTopOf="@id/btnSosEmergency"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/toolbarDashboard">
@@ -31,7 +31,6 @@
             android:layout_height="wrap_content"
             android:padding="20dp">
 
-            <!-- Top Device Banner Card -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardDeviceHeader"
                 android:layout_width="0dp"
@@ -80,11 +79,10 @@
                 </androidx.constraintlayout.widget.ConstraintLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- 2x2 Grid Row 1 Left: Protection Status -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardStatProtection"
                 android:layout_width="0dp"
-                android:layout_height="150dp"
+                android:layout_height="145dp"
                 android:layout_marginTop="16dp"
                 android:layout_marginEnd="8dp"
                 app:cardBackgroundColor="@color/colorSurface"
@@ -133,11 +131,10 @@
                 </androidx.constraintlayout.widget.ConstraintLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- 2x2 Grid Row 1 Right: Today's Screen Time -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardStatScreenTime"
                 android:layout_width="0dp"
-                android:layout_height="150dp"
+                android:layout_height="145dp"
                 android:layout_marginStart="8dp"
                 android:layout_marginTop="16dp"
                 app:cardBackgroundColor="@color/colorSurface"
@@ -185,11 +182,10 @@
                 </androidx.constraintlayout.widget.ConstraintLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- 2x2 Grid Row 2 Left: Blocked Apps Count -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardStatBlocked"
                 android:layout_width="0dp"
-                android:layout_height="150dp"
+                android:layout_height="145dp"
                 android:layout_marginTop="16dp"
                 android:layout_marginEnd="8dp"
                 app:cardBackgroundColor="@color/colorSurface"
@@ -237,11 +233,10 @@
                 </androidx.constraintlayout.widget.ConstraintLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- 2x2 Grid Row 2 Right: Next Lock Time -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardStatNextLock"
                 android:layout_width="0dp"
-                android:layout_height="150dp"
+                android:layout_height="145dp"
                 android:layout_marginStart="8dp"
                 android:layout_marginTop="16dp"
                 app:cardBackgroundColor="@color/colorSurface"
@@ -288,9 +283,25 @@
                         app:layout_constraintStart_toStartOf="parent" />
                 </androidx.constraintlayout.widget.ConstraintLayout>
             </com.google.android.material.card.MaterialCardView>
-
         </androidx.constraintlayout.widget.ConstraintLayout>
     </ScrollView>
+
+    <!-- জরুরি SOS বাটন -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnSosEmergency"
+        android:layout_width="0dp"
+        android:layout_height="56dp"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="10dp"
+        android:text="@string/btn_sos"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        app:backgroundTint="@color/statusRed"
+        app:cornerRadius="16dp"
+        app:layout_constraintBottom_toTopOf="@id/tvLastSync"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
 
     <TextView
         android:id="@+id/tvLastSync"
@@ -298,7 +309,7 @@
         android:layout_height="wrap_content"
         android:background="@color/colorSurface"
         android:gravity="center"
-        android:padding="14dp"
+        android:padding="12dp"
         android:textColor="@color/colorTextSecondary"
         android:textSize="13sp"
         app:layout_constraintBottom_toBottomOf="parent"
