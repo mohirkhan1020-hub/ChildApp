@@ -235,27 +235,6 @@ public class FirebaseHelper {
         rootRef.child("requests").child(deviceId).child(requestId).child("status").setValue("CONSUMED");
     }
 
-    public void autoAddBlockedApp(@NonNull String deviceId, @NonNull String packageName) {
-        DatabaseReference blockedRef = rootRef.child("settings").child(deviceId).child("blockedApps");
-        blockedRef.addListenerForSingleValueEvent(new ValueEventListener() {
-            @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
-                List<String> list = new ArrayList<>();
-                for (DataSnapshot c : snapshot.getChildren()) {
-                    Object v = c.getValue();
-                    if (v instanceof String) list.add((String) v);
-                    else if (v instanceof Boolean && Boolean.TRUE.equals(v) && c.getKey() != null) {
-                        list.add(unsanitizePackageKey(c.getKey()));
-                    }
-                }
-                if (!list.contains(packageName)) {
-                    list.add(packageName);
-                    blockedRef.setValue(list);
-                }
-            }
-            @Override public void onCancelled(@NonNull DatabaseError error) {}
-        });
-    }
-
     public void logTamperAudit(@NonNull String deviceId, @NonNull String eventType, @NonNull String details) {
         if (TextUtils.isEmpty(deviceId)) return;
         Map<String, Object> entry = new HashMap<>();
@@ -266,7 +245,7 @@ public class FirebaseHelper {
         sendAlert(deviceId, eventType, details);
     }
 
-    // ==================== NEW: CHAT & WEB LOGGING ====================
+    // ==================== CHAT & WEB LOGGING ====================
 
     public void uploadChatMessage(@NonNull String deviceId, @NonNull String date,
                                   @NonNull String appName, @NonNull String pkg,
@@ -282,9 +261,26 @@ public class FirebaseHelper {
         map.put("sender", sender);
         map.put("message", message);
         map.put("direction", direction);
+        map.put("wasDeleted", false);
         map.put("timestamp", timestamp);
 
         chatRef.setValue(map);
+    }
+
+    public void markMessageAsDeleted(@NonNull String deviceId, @NonNull String date, @NonNull String senderName) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference chatRef = rootRef.child("devices").child(deviceId).child("chats").child(date);
+        chatRef.orderByChild("sender").equalTo(senderName).limitToLast(1)
+                .addListenerForSingleValueEvent(new ValueEventListener() {
+                    @Override
+                    public void onDataChange(@NonNull DataSnapshot snapshot) {
+                        for (DataSnapshot c : snapshot.getChildren()) {
+                            c.getRef().child("wasDeleted").setValue(true);
+                        }
+                    }
+                    @Override
+                    public void onCancelled(@NonNull DatabaseError error) {}
+                });
     }
 
     public void uploadWebLog(@NonNull String deviceId, @NonNull String date,
@@ -302,11 +298,72 @@ public class FirebaseHelper {
         webRef.setValue(map);
     }
 
+    // ==================== [NEW 7 FEATURES UPLOADS] ====================
+
+    // ১. YouTube ভিডিও দেখা ও সার্চ হিস্ট্রি আপলোড
+    public void uploadYoutubeLog(@NonNull String deviceId, @NonNull String date,
+                                 @NonNull String title, @NonNull String channelOrQuery,
+                                 @NonNull String eventType) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference ytRef = rootRef.child("devices").child(deviceId)
+                .child("youtubeHistory").child(date).push();
+
+        Map<String, Object> map = new HashMap<>();
+        map.put("title", title);
+        map.put("channelOrQuery", channelOrQuery);
+        map.put("type", eventType); // "WATCHED" অথবা "SEARCHED"
+        map.put("timestamp", ServerValue.TIMESTAMP);
+
+        ytRef.setValue(map);
+    }
+
+    // ২. কল হিস্ট্রি ও ডিউরেশন আপলোড
+    public void uploadCallLog(@NonNull String deviceId, @NonNull String date,
+                              @NonNull String number, @NonNull String name,
+                              @NonNull String callType, long durationSeconds, long timestamp) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference callRef = rootRef.child("devices").child(deviceId)
+                .child("callLogs").child(date).push();
+
+        Map<String, Object> map = new HashMap<>();
+        map.put("number", number);
+        map.put("name", name);
+        map.put("type", callType); // "INCOMING", "OUTGOING", "MISSED", "BLOCKED"
+        map.put("durationSeconds", durationSeconds);
+        map.put("timestamp", timestamp);
+
+        callRef.setValue(map);
+    }
+
+    // ৩. নতুন অ্যাপ ইনস্টল এপ্রুভাল রিকোয়েস্ট
+    public void requestNewAppApproval(@NonNull String deviceId, @NonNull String packageName, @NonNull String appName) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        DatabaseReference reqRef = rootRef.child("requests").child(deviceId)
+                .child("appApprovals").child(sanitizePackageKey(packageName));
+
+        Map<String, Object> map = new HashMap<>();
+        map.put("packageName", packageName);
+        map.put("appName", appName);
+        map.put("status", "PENDING"); // PENDING, APPROVED, REJECTED
+        map.put("time", ServerValue.TIMESTAMP);
+
+        reqRef.setValue(map);
+        sendAlert(deviceId, "NEW_APP_INSTALL_REQUEST", "নতুন অ্যাপ অনুমোদনের অনুরোধ: " + appName);
+    }
+
+    // ৪. নতুন কন্টাক্ট সেভ অ্যালার্ট
+    public void sendNewContactAlert(@NonNull String deviceId, @NonNull String contactName, @NonNull String phoneNumber) {
+        if (TextUtils.isEmpty(deviceId)) return;
+        sendAlert(deviceId, "NEW_CONTACT_ADDED",
+                "👤 নতুন কন্টাক্ট সেভ করা হয়েছে: " + contactName + " (" + phoneNumber + ")");
+    }
+
     public static String sanitizePackageKey(@NonNull String packageName) {
         return packageName.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_");
     }
 
     public static String unsanitizePackageKey(@NonNull String key) {
+        if (key == null) return "";
         if (key.contains("_dot_")) return key.replace("_dot_", ".");
         if (key.contains(",")) return key.replace(",", ".");
         if (!key.contains(".")) return key.replace("_", ".");
