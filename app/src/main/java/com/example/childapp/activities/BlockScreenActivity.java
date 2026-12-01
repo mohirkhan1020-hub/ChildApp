@@ -70,7 +70,7 @@ public class BlockScreenActivity extends AppCompatActivity {
             tvTitle.setText(R.string.block_title_tamper);
             tvSubtitle.setText(R.string.block_desc_tamper);
             btnRequestTime.setVisibility(View.GONE);
-        } else if (AppBlockService.REASON_WEB_BLOCKED.equals(blockReason)) {
+        } else if ("WEB_BLOCKED".equals(blockReason)) {
             tvTitle.setText("ওয়েবসাইট ব্লক করা হয়েছে 🛡️");
             tvSubtitle.setText("নিরাপত্তাজনিত কারণে এই ওয়েবসাইটে প্রবেশ নিষেধ।");
             btnRequestTime.setVisibility(View.GONE);
