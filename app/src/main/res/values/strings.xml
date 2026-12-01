@@ -5,9 +5,7 @@
     <string name="accessibility_service_label">Child Guard App Blocker</string>
     <string name="accessibility_service_description">Monitors active apps to enforce parental blocklists, daily screen limits, and bedtime schedules. / প্যারেন্টাল কন্ট্রোলের জন্য অ্যাপ ব্লকিং ও স্ক্রিন টাইম পরিচালনা করে।</string>
     <string name="device_admin_label">Child Guard Protection</string>
-    <string name="device_admin_description">Prevents unauthorized uninstallation and allows parents to remotely lock this device. / অনুমতি ছাড়া অ্যাপ OCATION" />
-
-    aবং রিমোট লক সক্রিয় রাখে।</string>
+    <string name="device_admin_description">Prevents unauthorized uninstallation and allows parents to remotely lock this device. / অনুমতি ছাড়া অ্যাপ আনইনস্টল রোধ করে এবং রিমোট লক সক্রিয় রাখে।</string>
     <string name="device_admin_enabled_msg">Device protection enabled / ডিভাইস প্রটেকশন চালু হয়েছে</string>
     <string name="device_admin_disable_warning">Warning: Disabling protection will immediately notify your parent! / সতর্কতা: এটি বন্ধ করলে প্যারেন্টের কাছে অ্যালার্ট যাবে!</string>
 
@@ -80,8 +78,9 @@
     <string name="pin_error_wrong">ভুল PIN! আবার চেষ্টা করুন</string>
     <string name="msg_pin_bypass_granted">৫ মিনিটের জন্য আনলক করা হয়েছে</string>
     <string name="btn_request_time">Request +15 Min / +১৫ মিনিট চান</string>
-    <string name="msg_request_sent">প্যারেন্টের কাছে অনুরোধ পাঠানো হয়েছessentialWh
-     <string name="btn_sos">🚨 SOS EMERGENCY</string>
+    <string name="msg_request_sent">প্যারেন্টের কাছে অনুরোধ পাঠানো হয়েছে!</string>
+
+    <string name="btn_sos">🚨 SOS EMERGENCY</string>
     <string name="msg_sos_sent">SOS Alert &amp; Location sent to parent!</string>
-    <string name="perm_location_rationale">Allow location so parents can see your safety &amp; SOS location.</string> 
+    <string name="perm_location_rationale">Allow location so parents can see your safety &amp; SOS location.</string>
 </resources>
