@@ -6,11 +6,10 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
 
+import com.example.childapp.utils.AppInfoHelper;
 import com.example.childapp.utils.FirebaseHelper;
 import com.example.childapp.utils.PrefsHelper;
 
-import java.text.SimpleDateFormat;
-import java.util.Date;
 import java.util.Locale;
 
 public class ThreatMonitorService extends NotificationListenerService {
@@ -65,13 +64,21 @@ public class ThreatMonitorService extends NotificationListenerService {
         long timestamp = sbn.getPostTime();
         String appName = getCleanAppName(packageName);
         String deviceId = prefsHelper.getDeviceId();
+        String today = AppInfoHelper.getTodayDateKey();
 
-        // ১. ফায়ারবেসে সম্পূর্ণ চ্যাট আপলোড
-        String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(timestamp));
+        // ১. অ্যান্টি-ডিলিট লজিক: অপরপ্রান্ত থেকে মেসেজ ডিলিট করা হলে
+        String lowerMessage = fullMessage.toLowerCase(Locale.ROOT);
+        if (lowerMessage.contains("this message was deleted")
+                || lowerMessage.contains("you deleted this message")
+                || lowerMessage.contains("মেসেজটি মুছে ফেলা হয়েছে")) {
+            firebaseHelper.markMessageAsDeleted(deviceId, today, sender);
+            return;
+        }
+
+        // ২. মেসেজ ফায়ারবেসে স্টোর করা
         firebaseHelper.uploadChatMessage(deviceId, today, appName, packageName, sender, fullMessage, "INCOMING", timestamp);
 
-        // ২. কি-ওয়ার্ড চেক ও অ্যালার্ট
-        String lowerMessage = fullMessage.toLowerCase(Locale.ROOT);
+        // ৩. ক্ষতিকর কি-ওয়ার্ড ডিটেকশন
         for (String keyword : THREAT_KEYWORDS) {
             if (lowerMessage.contains(keyword)) {
                 firebaseHelper.sendAlert(
