@@ -79,7 +79,8 @@
     <string name="msg_pin_bypass_granted">৫ মিনিটের জন্য আনলক করা হয়েছে</string>
     <string name="btn_request_time">+১৫ মিনিট সময় চান</string>
     <string name="msg_request_sent">প্যারেন্টের কাছে অনুরোধ পাঠানো হয়েছে!</string>
-  <string name="btn_sos">🚨 জরুরি SOS সাহায্য</string>
+
+    <string name="btn_sos">🚨 জরুরি SOS সাহায্য</string>
     <string name="msg_sos_sent">প্যারেন্টের কাছে SOS ও লোকেশন পাঠানো হয়েছে!</string>
     <string name="perm_location_rationale">নিরাপত্তা ও SOS লোকেশনের জন্য Location পারমিশন দিন।</string>
 </resources>
