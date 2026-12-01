@@ -61,7 +61,7 @@
     <string name="just_now">Just now</string>
     <string name="menu_settings">Settings</string>
     <string name="menu_about">About</string>
-    <string name="about_message">Child Guard Parental Control\nVersion 1.0\n\nDevice ID: %1$s\nProtected by Parent App.</string>
+    <string name="about_message">Child Guard Parental Control\nVersion 2.0 Pro\n\nDevice ID: %1$s\nProtected by Parent App.</string>
 
     <string name="block_title_app">এই অ্যাপটি ব্লক করা হয়েছে</string>
     <string name="block_desc_app_generic">প্যারেন্টাল কন্ট্রোল দ্বারা এই অ্যাপ ব্যবহার সীমিত করা হয়েছে।</string>
@@ -70,7 +70,13 @@
     <string name="block_desc_sleep">এখন ঘুমানো বা পড়ার সময়। অনুগ্রহ করে পরে চেষ্টা করুন।</string>
     <string name="block_title_limit">আজকের সময়সীমা শেষ হয়েছে</string>
     <string name="block_desc_limit">আপনার প্রতিদিনের স্ক্রিন টাইম লিমিট পূর্ণ হয়েছে।</string>
+    <string name="block_title_app_limit">অ্যাপের সময়সীমা শেষ হয়েছে</string>
+    <string name="block_desc_app_limit">%1$s-এর আজকের নির্ধারিত সময় শেষ।</string>
+    <string name="block_title_tamper">সুরক্ষিত সেটিংস</string>
+    <string name="block_desc_tamper">সেটিংস বা প্লে স্টোর খুলতে প্যারেন্টের PIN দিন।</string>
     <string name="pin_prompt">প্যারেন্টের PIN দিন</string>
     <string name="pin_error_wrong">ভুল PIN! আবার চেষ্টা করুন</string>
     <string name="msg_pin_bypass_granted">৫ মিনিটের জন্য আনলক করা হয়েছে</string>
+    <string name="btn_request_time">Request +15 Min / +১৫ মিনিট চান</string>
+    <string name="msg_request_sent">প্যারেন্টের কাছে অনুরোধ পাঠানো হয়েছে!</string>
 </resources>
