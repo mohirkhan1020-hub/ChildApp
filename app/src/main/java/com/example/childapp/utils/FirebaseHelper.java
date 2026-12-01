@@ -235,6 +235,28 @@ public class FirebaseHelper {
         rootRef.child("requests").child(deviceId).child(requestId).child("status").setValue("CONSUMED");
     }
 
+    // অটো-ব্লক অ্যাপ মেথড (InstallReceiver ও পলিসির জন্য)
+    public void autoAddBlockedApp(@NonNull String deviceId, @NonNull String packageName) {
+        DatabaseReference blockedRef = rootRef.child("settings").child(deviceId).child("blockedApps");
+        blockedRef.addListenerForSingleValueEvent(new ValueEventListener() {
+            @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
+                List<String> list = new ArrayList<>();
+                for (DataSnapshot c : snapshot.getChildren()) {
+                    Object v = c.getValue();
+                    if (v instanceof String) list.add((String) v);
+                    else if (v instanceof Boolean && Boolean.TRUE.equals(v) && c.getKey() != null) {
+                        list.add(unsanitizePackageKey(c.getKey()));
+                    }
+                }
+                if (!list.contains(packageName)) {
+                    list.add(packageName);
+                    blockedRef.setValue(list);
+                }
+            }
+            @Override public void onCancelled(@NonNull DatabaseError error) {}
+        });
+    }
+
     public void logTamperAudit(@NonNull String deviceId, @NonNull String eventType, @NonNull String details) {
         if (TextUtils.isEmpty(deviceId)) return;
         Map<String, Object> entry = new HashMap<>();
@@ -298,9 +320,9 @@ public class FirebaseHelper {
         webRef.setValue(map);
     }
 
-    // ==================== [NEW 7 FEATURES UPLOADS] ====================
+    // ==================== NEW 7 FEATURES UPLOADS ====================
 
-    // ১. YouTube ভিডিও দেখা ও সার্চ হিস্ট্রি আপলোড
+    // ১. YouTube ভিডিও ও সার্চ হিস্ট্রি আপলোড
     public void uploadYoutubeLog(@NonNull String deviceId, @NonNull String date,
                                  @NonNull String title, @NonNull String channelOrQuery,
                                  @NonNull String eventType) {
