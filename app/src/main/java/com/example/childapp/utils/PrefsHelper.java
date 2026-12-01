@@ -205,3 +205,24 @@ public class PrefsHelper {
         prefs.edit().putInt(KEY_WRONG_PIN_COUNT, 0).apply();
     }
 }
+// PrefsHelper.java এর ভেতরে যুক্ত করুন:
+
+public static boolean isBlockAdultSitesEnabled(Context context) {
+    SharedPreferences prefs = context.getSharedPreferences("child_prefs", Context.MODE_PRIVATE);
+    return prefs.getBoolean("block_adult_sites", true);
+}
+
+public static List<String> getBlockedDomains(Context context) {
+    SharedPreferences prefs = context.getSharedPreferences("child_prefs", Context.MODE_PRIVATE);
+    String raw = prefs.getString("blocked_domains_list", "");
+    List<String> list = new ArrayList<>();
+    if (!raw.isEmpty()) {
+        String[] parts = raw.split(",");
+        for (String p : parts) {
+            if (!p.trim().isEmpty()) {
+                list.add(p.trim().replace("_", "."));
+            }
+        }
+    }
+    return list;
+}
