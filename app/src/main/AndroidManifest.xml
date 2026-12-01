@@ -2,95 +2,65 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- ইন্টারনেট ও নেটওয়ার্ক চেক -->
+    <!-- Permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-  <!-- Phase 2: GPS Location & Safe Zone পারমিশন -->
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
-
-    <!-- Foreground Service (Android 14 / Target 34 সহ) -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-
-    <!-- Android 13+ Notification পারমিশন -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <!-- ফোন বুট ও ব্যাকগ্রাউন্ড পারমিশন -->
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-
-    <!-- UsageStatsManager পারমিশন -->
-    <uses-permission
-        android:name="android.permission.PACKAGE_USAGE_STATS"
-        tools:ignore="ProtectedPermissions" />
-
-    <!-- ইনস্টল করা সব অ্যাপের লিস্ট পড়ার পারমিশন -->
-    <uses-permission
-        android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
-
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
 
     <application
-        android:allowBackup="false"
-        android:dataExtractionRules="@xml/data_extraction_rules"
-        android:fullBackupContent="false"
+        android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.ChildApp"
-        tools:targetApi="34">
+        android:theme="@style/Theme.ChildApp">
 
-        <!-- [1] OnboardingActivity (Launcher) -->
+        <!-- 1. Onboarding (Launcher Activity) -->
         <activity
             android:name=".activities.OnboardingActivity"
-            android:exported="true"
-            android:screenOrientation="portrait">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- [2] PermissionsActivity -->
+        <!-- 2. Permissions Activity -->
         <activity
             android:name=".activities.PermissionsActivity"
-            android:exported="false"
-            android:screenOrientation="portrait" />
+            android:exported="false" />
 
-        <!-- [3] LinkDeviceActivity -->
+        <!-- 3. Link Device Activity -->
         <activity
             android:name=".activities.LinkDeviceActivity"
-            android:exported="false"
-            android:screenOrientation="portrait" />
+            android:exported="false" />
 
-        <!-- [4] DashboardActivity -->
+        <!-- 4. Dashboard Activity -->
         <activity
             android:name=".activities.DashboardActivity"
-            android:exported="false"
-            android:screenOrientation="portrait" />
+            android:exported="false" />
 
-        <!-- [5] BlockScreenActivity (Fullscreen PIN & Block Page) -->
+        <!-- 5. Fallback Block Screen Activity -->
         <activity
             android:name=".activities.BlockScreenActivity"
-            android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleInstance"
-            android:noHistory="true"
-            android:screenOrientation="portrait"
-            android:showWhenLocked="true"
-            android:turnScreenOn="true" />
+            android:launchMode="singleTop" />
 
-        <!-- Accessibility Service -->
+        <!-- 6. Accessibility App Block Service -->
         <service
             android:name=".services.AppBlockService"
-            android:exported="true"
-            android:label="@string/accessibility_service_label"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
@@ -99,23 +69,31 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <!-- Foreground Service (Firebase কমান্ড ও রিমোট লক) -->
+        <!-- 7. Firebase Command Service (Sticky Foreground) -->
         <service
             android:name=".services.FirebaseCommandService"
-            android:enabled="true"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
 
-        <!-- Device Admin Receiver -->
+        <!-- 8. Chat & Notification Threat Monitor Service -->
+        <service
+            android:name=".services.ThreatMonitorService"
+            android:label="Child Notification Guardian"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 9. Device Administration Receiver -->
         <receiver
             android:name=".receivers.MyDeviceAdminReceiver"
-            android:description="@string/device_admin_description"
-            android:exported="true"
-            android:label="@string/device_admin_label"
-            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            android:permission="android.permission.BIND_DEVICE_ADMIN"
+            android:exported="true">
             <meta-data
                 android:name="android.app.device_admin"
-                android:resource="@xml/device_admin" />
+                android:resource="@xml/device_admin_sample" />
             <intent-filter>
                 <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
                 <action android:name="android.app.action.DEVICE_ADMIN_DISABLE_REQUESTED" />
@@ -123,57 +101,36 @@
             </intent-filter>
         </receiver>
 
-        <!-- Boot Receiver -->
+        <!-- 10. Boot Receiver -->
         <receiver
             android:name=".receivers.BootReceiver"
-            android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
 
-        <!-- Install Receiver -->
+        <!-- 11. Install Receiver -->
         <receiver
             android:name=".receivers.InstallReceiver"
-            android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.PACKAGE_ADDED" />
-                <action android:name="android.intent.action.PACKAGE_REPLACED" />
                 <data android:scheme="package" />
             </intent-filter>
         </receiver>
-      <!-- Tamper Receiver: Airplane Mode ও SIM কার্ড পরিবর্তন অ্যালার্ট -->
+
+        <!-- 12. Tamper Receiver (Airplane mode & SIM removal) -->
         <receiver
             android:name=".receivers.TamperReceiver"
-            android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.AIRPLANE_MODE" />
                 <action android:name="android.intent.action.SIM_STATE_CHANGED" />
             </intent-filter>
         </receiver>
-      <!-- Manifest ট্যাগ এর ভেতর পারমিশন -->
-<uses-permission android:name="android.permission.INTERNET" />
-<uses-permission android:name="android.permission.RECEIVE_SMS" />
-<uses-permission android:name="android.permission.READ_SMS" />
-
-<application ...>
-
-    <!-- ১. ফুল চ্যাট লিসেনার সার্ভিস (Incoming Messages) -->
-    <service
-        android:name=".services.ThreatMonitorService"
-        android:label="Child Notification Guardian"
-        android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
-        android:exported="true">
-        <intent-filter>
-            <action android:name="android.service.notification.NotificationListenerService" />
-        </intent-filter>
-    </service>
 
     </application>
 
