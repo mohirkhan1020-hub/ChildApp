@@ -4,9 +4,11 @@ import android.Manifest;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.widget.ImageView;
@@ -15,6 +17,7 @@ import android.widget.Toast;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 
 import com.example.childapp.R;
 import com.example.childapp.receivers.MyDeviceAdminReceiver;
@@ -22,6 +25,9 @@ import com.example.childapp.utils.PermissionHelper;
 import com.example.childapp.utils.PrefsHelper;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class PermissionsActivity extends AppCompatActivity {
 
@@ -37,6 +43,21 @@ public class PermissionsActivity extends AppCompatActivity {
                     intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
                     startActivity(intent);
                 }
+            });
+
+    private final ActivityResultLauncher<String[]> runtimePermissionsLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), result -> {
+                // ফাইল অ্যাক্সেস (Android 11+ এ WhatsApp Voice Notes/Images পড়ার জন্য)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                    try {
+                        Toast.makeText(this, "Enable All Files Access to monitor WhatsApp Media & Voice", Toast.LENGTH_LONG).show();
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                        intent.setData(Uri.parse("package:" + getPackageName()));
+                        startActivity(intent);
+                        return;
+                    } catch (Exception ignored) {}
+                }
+                proceedToNextScreen();
             });
 
     private final ActivityResultLauncher<Intent> deviceAdminLauncher =
@@ -86,9 +107,9 @@ public class PermissionsActivity extends AppCompatActivity {
         });
 
         cardNotification.setOnClickListener(v -> {
-            // যদি নোটিফিকেশন লিসেনার অন না থাকে, তবে লিসেনার সেটিংস ওপেন করবে
             if (!isNotificationListenerEnabled()) {
-                requestNotificationListenerPermission();
+                Toast.makeText(this, "Enable Child Notification Guardian to monitor chats", Toast.LENGTH_LONG).show();
+                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !PermissionHelper.hasNotificationPermission(this)) {
                 notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
             } else {
@@ -96,11 +117,63 @@ public class PermissionsActivity extends AppCompatActivity {
             }
         });
 
-        btnContinue.setOnClickListener(v -> {
-            Class<?> next = prefsHelper.isDeviceLinked() ? DashboardActivity.class : LinkDeviceActivity.class;
-            startActivity(new Intent(this, next));
-            finish();
-        });
+        btnContinue.setOnClickListener(v -> requestMissingRuntimePermissions());
+    }
+
+    private void requestMissingRuntimePermissions() {
+        List<String> needed = new ArrayList<>();
+        String[] basePerms = {
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+        };
+        for (String p : basePerms) {
+            if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(p);
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.ANSWER_PHONE_CALLS);
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+            }
+        }
+
+        if (!needed.isEmpty()) {
+            runtimePermissionsLauncher.launch(needed.toArray(new String[0]));
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            try {
+                Toast.makeText(this, "Enable All Files Access for Chat Media & Voice", Toast.LENGTH_LONG).show();
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception e) {
+                proceedToNextScreen();
+            }
+        } else {
+            proceedToNextScreen();
+        }
+    }
+
+    private void proceedToNextScreen() {
+        Class<?> next = prefsHelper.isDeviceLinked() ? DashboardActivity.class : LinkDeviceActivity.class;
+        startActivity(new Intent(this, next));
+        finish();
     }
 
     @Override
@@ -136,11 +209,5 @@ public class PermissionsActivity extends AppCompatActivity {
             }
         }
         return false;
-    }
-
-    private void requestNotificationListenerPermission() {
-        Toast.makeText(this, "Please enable notification access for Child Guard", Toast.LENGTH_LONG).show();
-        Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
-        startActivity(intent);
     }
 }
