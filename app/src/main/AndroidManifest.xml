@@ -2,26 +2,36 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Permissions -->
+    <!-- Core & Network -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- Location -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- Overlay & Usage -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- SMS, Call Blocker, Call Logs, Contacts -->
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
-
-    <!-- কল, কল লগ ও কন্টাক্ট পারমিশন -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+
+    <!-- Chat Media (WhatsApp Photo & Voice Note Access) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
 
     <application
         android:allowBackup="true"
@@ -31,7 +41,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.ChildApp">
 
-        <!-- 1. Onboarding -->
         <activity
             android:name=".activities.OnboardingActivity"
             android:exported="true">
@@ -41,24 +50,14 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".activities.PermissionsActivity"
-            android:exported="false" />
-
-        <activity
-            android:name=".activities.LinkDeviceActivity"
-            android:exported="false" />
-
-        <activity
-            android:name=".activities.DashboardActivity"
-            android:exported="false" />
-
+        <activity android:name=".activities.PermissionsActivity" android:exported="false" />
+        <activity android:name=".activities.LinkDeviceActivity" android:exported="false" />
+        <activity android:name=".activities.DashboardActivity" android:exported="false" />
         <activity
             android:name=".activities.BlockScreenActivity"
             android:exported="false"
             android:launchMode="singleTop" />
 
-        <!-- 2. Services -->
         <service
             android:name=".services.AppBlockService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
@@ -73,7 +72,6 @@
 
         <service
             android:name=".services.FirebaseCommandService"
-            android:foregroundServiceType="dataSync"
             android:exported="false" />
 
         <service
@@ -86,7 +84,6 @@
             </intent-filter>
         </service>
 
-        <!-- 3. Receivers -->
         <receiver
             android:name=".receivers.MyDeviceAdminReceiver"
             android:permission="android.permission.BIND_DEVICE_ADMIN"
