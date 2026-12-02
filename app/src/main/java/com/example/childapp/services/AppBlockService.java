@@ -3,22 +3,17 @@ package com.example.childapp.services;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.animation.ObjectAnimator;
-import android.app.admin.DevicePolicyManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.PixelFormat;
-import android.media.AudioAttributes;
-import android.media.AudioManager;
-import android.media.MediaPlayer;
-import android.media.RingtoneManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.ContactsContract;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
@@ -35,15 +30,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.core.content.ContextCompat;
 
 import com.example.childapp.R;
 import com.example.childapp.activities.BlockScreenActivity;
-import com.example.childapp.models.Command;
-import com.example.childapp.receivers.MyDeviceAdminReceiver;
+import com.example.childapp.activities.LinkDeviceActivity;
 import com.example.childapp.utils.AppInfoHelper;
-import com.example.childapp.utils.ContactObserver;
 import com.example.childapp.utils.FirebaseHelper;
-import com.example.childapp.utils.LocationTelemetryHelper;
 import com.example.childapp.utils.MediaWatcherHelper;
 import com.example.childapp.utils.PrefsHelper;
 import com.google.android.material.button.MaterialButton;
@@ -82,7 +75,6 @@ public class AppBlockService extends AccessibilityService {
 
     private static final long BLOCK_COOLDOWN_MS = 1000L;
     private static final long USAGE_CHECK_INTERVAL_MS = 30_000L;
-    private static final long HEARTBEAT_INTERVAL_MS = 2 * 60 * 1000L;
 
     private PrefsHelper prefsHelper;
     private FirebaseHelper firebaseHelper;
@@ -92,21 +84,7 @@ public class AppBlockService extends AccessibilityService {
     private ValueEventListener settingsListener;
     private ValueEventListener requestListener;
     private ValueEventListener approvalsListener;
-    private ValueEventListener lockListener;
-    private ValueEventListener sirenListener;
-    private ValueEventListener safeZoneListener;
-
-    private DevicePolicyManager devicePolicyManager;
-    private ComponentName adminComponent;
-    private ContactObserver contactObserver;
-    private MediaPlayer sirenPlayer;
-    private boolean lowBatteryAlerted = false;
-    private double lastSavedLat = 0, lastSavedLng = 0;
-    private boolean safeZoneEnabled = false;
-    private double safeLat = 0, safeLng = 0;
-    private float safeRadius = 200f;
-    private String safeZoneName = "Safe Zone";
-    private Boolean wasInsideZone = null;
+    private BroadcastReceiver linkReceiver;
 
     private final Set<String> blockedAppsCache = new HashSet<>();
     private final Set<String> studyAppsCache = new HashSet<>();
@@ -137,14 +115,6 @@ public class AppBlockService extends AccessibilityService {
     private View overlayView = null;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    private final Runnable heartbeatRunnable = new Runnable() {
-        @Override
-        public void run() {
-            syncTelemetryAndLocation();
-            mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
-        }
-    };
-
     private final Runnable mediaWatcherRunnable = new Runnable() {
         @Override
         public void run() {
@@ -172,8 +142,6 @@ public class AppBlockService extends AccessibilityService {
         firebaseHelper = new FirebaseHelper(this);
         mediaWatcherHelper = new MediaWatcherHelper(this);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-        devicePolicyManager = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
-        adminComponent = MyDeviceAdminReceiver.getComponentName(this);
         initEssentialWhitelist();
     }
 
@@ -200,16 +168,22 @@ public class AppBlockService extends AccessibilityService {
         prefsHelper.setServiceRunning(true);
         loadCachesFromPrefs();
 
-        try {
-            if (contactObserver == null) {
-                contactObserver = new ContactObserver(this, mainHandler);
-                getContentResolver().registerContentObserver(
-                        ContactsContract.Contacts.CONTENT_URI, true, contactObserver);
-            }
-        } catch (Exception ignored) {}
-
-        mainHandler.removeCallbacks(heartbeatRunnable);
-        mainHandler.postDelayed(heartbeatRunnable, 5000L);
+        // ডিভাইস লিংক হওয়ার সাথে সাথেই যেন লিসেনার চালু হয় সেজন্য ব্রডকাস্ট রিসিভার
+        if (linkReceiver == null) {
+            linkReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    firebaseHelper.ensureSignedIn(ok -> {
+                        if (ok) {
+                            attachAllListeners();
+                        }
+                    });
+                }
+            };
+            ContextCompat.registerReceiver(this, linkReceiver,
+                    new IntentFilter(LinkDeviceActivity.ACTION_DEVICE_LINKED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED);
+        }
 
         mainHandler.removeCallbacks(mediaWatcherRunnable);
         mainHandler.postDelayed(mediaWatcherRunnable, 10_000L);
@@ -220,7 +194,6 @@ public class AppBlockService extends AccessibilityService {
         firebaseHelper.ensureSignedIn(ok -> {
             if (ok) {
                 attachAllListeners();
-                syncTelemetryAndLocation();
             }
         });
     }
@@ -229,7 +202,6 @@ public class AppBlockService extends AccessibilityService {
         attachSettingsListener();
         attachRequestListener();
         attachAppApprovalListener();
-        attachCommandListeners();
     }
 
     private void loadCachesFromPrefs() {
@@ -256,165 +228,6 @@ public class AppBlockService extends AccessibilityService {
         essentialWhitelist.add("com.android.server.telecom");
         essentialWhitelist.add("com.android.phone");
         essentialWhitelist.add("com.google.android.inputmethod.latin");
-    }
-
-    private void syncTelemetryAndLocation() {
-        if (prefsHelper == null || !prefsHelper.isDeviceLinked()) return;
-        String deviceId = prefsHelper.getDeviceId();
-
-        firebaseHelper.updateLastSeen(deviceId);
-        prefsHelper.setLastSyncTime(System.currentTimeMillis());
-
-        int battery = LocationTelemetryHelper.getBatteryPercent(this);
-        boolean charging = LocationTelemetryHelper.isCharging(this);
-        String network = LocationTelemetryHelper.getNetworkType(this);
-        firebaseHelper.uploadTelemetry(deviceId, battery, charging, network);
-
-        if (battery > 0 && battery <= 15 && !charging && !lowBatteryAlerted) {
-            lowBatteryAlerted = true;
-            firebaseHelper.sendAlert(deviceId, "LOW_BATTERY",
-                    "🔋 সতর্কতা! শিশুর ফোনের চার্জ মাত্র " + battery + "% বাকি আছে।");
-        } else if (battery > 25 || charging) {
-            lowBatteryAlerted = false;
-        }
-
-        if (LocationTelemetryHelper.hasLocationPermission(this)) {
-            LocationTelemetryHelper.fetchCurrentLocation(this, (lat, lng, accuracy) -> {
-                boolean moved = lastSavedLat == 0
-                        || LocationTelemetryHelper.distanceMeters(lat, lng, lastSavedLat, lastSavedLng) >= 40f;
-                if (moved) {
-                    lastSavedLat = lat;
-                    lastSavedLng = lng;
-                }
-                firebaseHelper.uploadLocation(deviceId, lat, lng, accuracy,
-                        AppInfoHelper.getTodayDateKey(), moved);
-                checkSafeZone(deviceId, lat, lng);
-            });
-        }
-    }
-
-    private void checkSafeZone(String deviceId, double lat, double lng) {
-        if (!safeZoneEnabled || (safeLat == 0 && safeLng == 0)) return;
-        float dist = LocationTelemetryHelper.distanceMeters(lat, lng, safeLat, safeLng);
-        boolean isInside = dist <= safeRadius;
-
-        if (wasInsideZone != null && wasInsideZone != isInside) {
-            if (isInside) {
-                firebaseHelper.sendAlert(deviceId, "GEOFENCE_ENTER",
-                        "📍 শিশু '" + safeZoneName + "' এরিয়ায় প্রবেশ করেছে।");
-            } else {
-                firebaseHelper.sendAlert(deviceId, "GEOFENCE_EXIT",
-                        "🚨 সতর্কতা! শিশু '" + safeZoneName + "' সেফ জোনের বাইরে গেছে!");
-            }
-        }
-        wasInsideZone = isInside;
-    }
-
-    private void attachCommandListeners() {
-        if (!prefsHelper.isDeviceLinked()) return;
-        String deviceId = prefsHelper.getDeviceId();
-        if (TextUtils.isEmpty(deviceId)) return;
-
-        if (lockListener == null) {
-            lockListener = new ValueEventListener() {
-                @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
-                    if (!snapshot.exists()) return;
-                    boolean shouldLock = false;
-                    Object val = snapshot.getValue();
-                    if (val instanceof Boolean) shouldLock = (Boolean) val;
-                    else {
-                        Command cmd = snapshot.getValue(Command.class);
-                        if (cmd != null && cmd.isActive()) shouldLock = true;
-                    }
-                    if (shouldLock) executeRemoteLock(deviceId);
-                }
-                @Override public void onCancelled(@NonNull DatabaseError error) {}
-            };
-            firebaseHelper.listenToLockCommand(deviceId, lockListener);
-        }
-
-        if (sirenListener == null) {
-            sirenListener = new ValueEventListener() {
-                @Override public void onDataChange(@NonNull DataSnapshot snapshot) {
-                    if (Boolean.TRUE.equals(snapshot.getValue(Boolean.class))) {
-                        playLoudSiren(deviceId);
-                    } else if (Boolean.FALSE.equals(snapshot.getValue(Boolean.class))) {
-                        stopSiren();
-                    }
-                }
-                @Override public void onCancelled(@NonNull DatabaseError error) {}
-            };
-            firebaseHelper.listenToSirenCommand(deviceId, sirenListener);
-        }
-
-        if (safeZoneListener == null) {
-            safeZoneListener = new ValueEventListener() {
-                @Override public void onDataChange(@NonNull DataSnapshot s) {
-                    safeZoneEnabled = Boolean.TRUE.equals(s.child("enabled").getValue(Boolean.class));
-                    Object latObj = s.child("lat").getValue();
-                    Object lngObj = s.child("lng").getValue();
-                    Object radObj = s.child("radiusMeters").getValue();
-                    String name = s.child("name").getValue(String.class);
-                    if (latObj instanceof Number) safeLat = ((Number) latObj).doubleValue();
-                    if (lngObj instanceof Number) safeLng = ((Number) lngObj).doubleValue();
-                    if (radObj instanceof Number) safeRadius = ((Number) radObj).floatValue();
-                    if (!TextUtils.isEmpty(name)) safeZoneName = name;
-                }
-                @Override public void onCancelled(@NonNull DatabaseError error) {}
-            };
-            firebaseHelper.listenToSafeZone(deviceId, safeZoneListener);
-        }
-    }
-
-    private void executeRemoteLock(String deviceId) {
-        if (devicePolicyManager != null && devicePolicyManager.isAdminActive(adminComponent)) {
-            try { devicePolicyManager.lockNow(); } catch (SecurityException ignored) {}
-        } else {
-            firebaseHelper.sendAlert(deviceId, "LOCK_FAILED",
-                    "Device Admin চালু না থাকায় রিমোট লক করা যায়নি।");
-        }
-        firebaseHelper.resetLockCommand(deviceId);
-    }
-
-    private void playLoudSiren(String deviceId) {
-        stopSiren();
-        try {
-            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            if (am != null) {
-                int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
-                am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0);
-            }
-            Uri alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-            if (alarmUri == null) alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-
-            sirenPlayer = new MediaPlayer();
-            sirenPlayer.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build());
-            sirenPlayer.setDataSource(this, alarmUri);
-            sirenPlayer.setLooping(true);
-            sirenPlayer.prepare();
-            sirenPlayer.start();
-
-            mainHandler.postDelayed(() -> {
-                stopSiren();
-                firebaseHelper.resetSirenCommand(deviceId);
-            }, 20_000L);
-        } catch (Exception e) {
-            Log.e(TAG, "Siren failed: " + e.getMessage());
-            firebaseHelper.resetSirenCommand(deviceId);
-        }
-    }
-
-    private void stopSiren() {
-        if (sirenPlayer != null) {
-            try {
-                if (sirenPlayer.isPlaying()) sirenPlayer.stop();
-                sirenPlayer.release();
-            } catch (Exception ignored) {}
-            sirenPlayer = null;
-        }
     }
 
     private void attachSettingsListener() {
@@ -463,6 +276,16 @@ public class AppBlockService extends AccessibilityService {
                 multiSchedulesCache.addAll(newSchedules);
                 prefsHelper.setMultiSchedules(newSchedules);
 
+                DataSnapshot tamperSnap = snapshot.child("antiTamper");
+                if (tamperSnap.exists()) {
+                    Boolean gs = tamperSnap.child("guardSettings").getValue(Boolean.class);
+                    Boolean gp = tamperSnap.child("guardPlayStore").getValue(Boolean.class);
+                    Boolean al = tamperSnap.child("autoLockNewApps").getValue(Boolean.class);
+                    if (gs != null) prefsHelper.setGuardSettingsEnabled(gs);
+                    if (gp != null) prefsHelper.setGuardPlayStoreEnabled(gp);
+                    if (al != null) prefsHelper.setAutoLockNewApps(al);
+                }
+
                 DataSnapshot webSnap = snapshot.child("webSafety");
                 if (webSnap.exists()) {
                     Boolean adult = webSnap.child("blockAdultSites").getValue(Boolean.class);
@@ -503,7 +326,9 @@ public class AppBlockService extends AccessibilityService {
                 prefsHelper.setLastSyncTime(System.currentTimeMillis());
             }
 
-            @Override public void onCancelled(@NonNull DatabaseError error) {}
+            @Override public void onCancelled(@NonNull DatabaseError error) {
+                Log.e(TAG, "Settings listener error: " + error.getMessage());
+            }
         };
         firebaseHelper.listenToSettings(deviceId, settingsListener);
     }
@@ -512,6 +337,10 @@ public class AppBlockService extends AccessibilityService {
         if (!prefsHelper.isDeviceLinked()) return;
         String deviceId = prefsHelper.getDeviceId();
         if (TextUtils.isEmpty(deviceId)) return;
+
+        if (requestListener != null) {
+            firebaseHelper.removeTimeRequestsListener(deviceId, requestListener);
+        }
 
         requestListener = new ValueEventListener() {
             @Override
@@ -591,7 +420,11 @@ public class AppBlockService extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || !prefsHelper.isDeviceLinked()) return;
 
-        if (settingsListener == null) attachAllListeners();
+        if (settingsListener == null) {
+            firebaseHelper.ensureSignedIn(ok -> {
+                if (ok) attachAllListeners();
+            });
+        }
 
         int eventType = event.getEventType();
         String packageName = extractForegroundPackage(event);
@@ -603,18 +436,15 @@ public class AppBlockService extends AccessibilityService {
             return;
         }
 
-        // ১. নতুন অ্যাপ এপ্রুভাল চেক
         if (prefsHelper.getPendingApprovalApps().contains(packageName)) {
             blockAppNow(packageName, REASON_APP_APPROVAL_PENDING);
             return;
         }
 
-        // ২. YouTube, Instagram Reels ও FB Reels মনিটরিং এবং ব্লকিং
         if (isReelsOrShortsApp(packageName)) {
             checkShortsAndReelsLive();
         }
 
-        // ৩. নিখুঁত আউটগোয়িং চ্যাট ক্যাপচার (কেবল Send বাটনে চাপলে রেকর্ড হবে)
         if (isMessagingApp(packageName)) {
             handleOutgoingChatCapture(event, packageName);
             if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED || eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
@@ -622,7 +452,6 @@ public class AppBlockService extends AccessibilityService {
             }
         }
 
-        // ৪. ওয়েব ব্রাউজার ইউআরএল ফিল্টারিং
         if (isBrowserApp(packageName)) {
             if (checkAndFilterBrowserUrl(packageName)) {
                 return;
@@ -633,7 +462,6 @@ public class AppBlockService extends AccessibilityService {
             return;
         }
 
-        // ৫. Anti-Tamper গার্ড
         if (isTamperScreen(packageName)) {
             long now = System.currentTimeMillis();
             if (now - lastTamperAlertTime > 10_000L) {
@@ -702,8 +530,7 @@ public class AppBlockService extends AccessibilityService {
                         performGlobalAction(GLOBAL_ACTION_BACK);
                         mainHandler.post(() -> {
                             Toast.makeText(AppBlockService.this,
-                                    "শর্ট ভিডিও/রিলস দেখার অনুমতি নেই!",
-                                    Toast.LENGTH_SHORT).show();
+                                    "শর্ট ভিডিও/রিলস দেখার অনুমতি নেই!", Toast.LENGTH_SHORT).show();
                             showBlockOverlay(pkg, REASON_REELS_QUOTA_EXCEEDED);
                         });
                     }
@@ -716,14 +543,11 @@ public class AppBlockService extends AccessibilityService {
 
     private void logYouTubeActivity(AccessibilityNodeInfo root) {
         long now = System.currentTimeMillis();
-
-        // ১. ভিডিও টাইটেল চেক
         String foundTitle = findTextByIds(root, new String[]{
                 "com.google.android.youtube:id/video_title",
                 "com.google.android.youtube:id/title"
         });
 
-        // Fallback: প্লেয়ার থাকলে টাইটেল খোঁজা
         if (!TextUtils.isEmpty(foundTitle) && foundTitle.length() > 4
                 && !foundTitle.equals(lastLoggedYtTitle) && (now - lastYtLogTime > 5000L)) {
             lastLoggedYtTitle = foundTitle;
@@ -732,7 +556,6 @@ public class AppBlockService extends AccessibilityService {
                     foundTitle, "YouTube Video", "WATCHED");
         }
 
-        // ২. সার্চ বক্স চেক
         String searchQuery = findTextByIds(root, new String[]{
                 "com.google.android.youtube:id/search_edit_text"
         });
@@ -909,14 +732,12 @@ public class AppBlockService extends AccessibilityService {
         return false;
     }
 
-    // আউটগোয়িং চ্যাট ক্যাপচার (শুধুমাত্র Send বাটনে চাপলেই পাঠাবে, এলোমেলো ক্লিকে নয়)
     private void handleOutgoingChatCapture(AccessibilityEvent event, String packageName) {
         int eventType = event.getEventType();
 
-        // বর্তমান চ্যাটিং পার্টনারের নাম হেডার থেকে খুঁজে নেওয়া
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root != null) {
-            String detectedPartner = extractChatHeaderName(root, packageName);
+            String detectedPartner = extractChatHeaderName(root);
             if (!TextUtils.isEmpty(detectedPartner)) {
                 activeChatPartner = detectedPartner;
                 if (mediaWatcherHelper != null) {
@@ -973,19 +794,17 @@ public class AppBlockService extends AccessibilityService {
         String id = node.getViewIdResourceName() != null ? node.getViewIdResourceName().toLowerCase(Locale.US) : "";
         String desc = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase(Locale.US) : "";
         String text = node.getText() != null ? node.getText().toString().toLowerCase(Locale.US) : "";
-
         return id.contains("send") || desc.equals("send") || desc.contains("send message") || text.equals("send") || desc.contains("পাঠান");
     }
 
-    private String extractChatHeaderName(AccessibilityNodeInfo root, String pkg) {
-        String[] headerIds = {
+    private String extractChatHeaderName(AccessibilityNodeInfo root) {
+        return findTextByIds(root, new String[]{
                 "com.whatsapp:id/conversation_contact_name",
                 "com.whatsapp.w4b:id/conversation_contact_name",
                 "com.facebook.orca:id/thread_title_name",
                 "com.instagram.android:id/thread_title",
                 "org.telegram.messenger:id/action_bar_title"
-        };
-        return findTextByIds(root, headerIds);
+        });
     }
 
     private boolean isBrowserApp(String pkg) {
@@ -1229,6 +1048,15 @@ public class AppBlockService extends AccessibilityService {
                 tvTitle.setText(R.string.block_title_tamper);
                 tvSubtitle.setText(R.string.block_desc_tamper);
                 btnRequestTime.setVisibility(View.GONE);
+            } else if (REASON_SLEEP_SCHEDULE.equals(reason)) {
+                tvTitle.setText(R.string.block_title_sleep);
+                tvSubtitle.setText(R.string.block_desc_sleep);
+            } else if (REASON_DAILY_LIMIT.equals(reason)) {
+                tvTitle.setText(R.string.block_title_limit);
+                tvSubtitle.setText(R.string.block_desc_limit);
+            } else if (REASON_APP_TIME_LIMIT.equals(reason)) {
+                tvTitle.setText(R.string.block_title_app_limit);
+                tvSubtitle.setText(getString(R.string.block_desc_app_limit, appName));
             } else {
                 tvTitle.setText(R.string.block_title_app);
                 tvSubtitle.setText(TextUtils.isEmpty(appName) ? getString(R.string.block_desc_app_generic) : getString(R.string.block_desc_app_named, appName));
@@ -1265,7 +1093,9 @@ public class AppBlockService extends AccessibilityService {
                     if (enteredPin.length() == 4) {
                         if (enteredPin.toString().equals(prefsHelper.getParentPin())) {
                             prefsHelper.resetWrongPinCount();
-                            prefsHelper.grantPinBypass(packageName, 5 * 60_000L);
+                            String target = (REASON_APP_BLOCKED.equals(reason) || REASON_APP_TIME_LIMIT.equals(reason))
+                                    ? packageName : PrefsHelper.BYPASS_GLOBAL;
+                            prefsHelper.grantPinBypass(target, 5 * 60_000L);
                             Toast.makeText(this, R.string.msg_pin_bypass_granted, Toast.LENGTH_SHORT).show();
                             removeBlockOverlay();
                         } else {
@@ -1354,23 +1184,19 @@ public class AppBlockService extends AccessibilityService {
 
     private void cleanupOnStop() {
         removeBlockOverlay();
-        stopSiren();
-        mainHandler.removeCallbacks(heartbeatRunnable);
         mainHandler.removeCallbacks(mediaWatcherRunnable);
         mainHandler.removeCallbacks(reelsTickerRunnable);
         prefsHelper.setServiceRunning(false);
 
-        if (contactObserver != null) {
-            try { getContentResolver().unregisterContentObserver(contactObserver); } catch (Exception ignored) {}
+        if (linkReceiver != null) {
+            try { unregisterReceiver(linkReceiver); } catch (Exception ignored) {}
+            linkReceiver = null;
         }
 
         if (prefsHelper.isDeviceLinked()) {
             String deviceId = prefsHelper.getDeviceId();
             if (settingsListener != null) firebaseHelper.removeSettingsListener(deviceId, settingsListener);
             if (requestListener != null) firebaseHelper.removeTimeRequestsListener(deviceId, requestListener);
-            if (lockListener != null) firebaseHelper.removeLockListener(deviceId, lockListener);
-            if (sirenListener != null) firebaseHelper.removeSirenListener(deviceId, sirenListener);
-            if (safeZoneListener != null) firebaseHelper.removeSafeZoneListener(deviceId, safeZoneListener);
         }
     }
 }
