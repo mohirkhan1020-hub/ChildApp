@@ -1,25 +1,19 @@
 package com.example.childapp.utils;
 
-import android.Manifest;
 import android.app.AppOpsManager;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.content.Context;
-import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Process;
 import android.provider.Settings;
 import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
-import androidx.core.content.ContextCompat;
 
 import com.example.childapp.receivers.MyDeviceAdminReceiver;
 import com.example.childapp.services.AppBlockService;
 
-/**
- * সব স্পেশাল পারমিশন (Accessibility, UsageStats, DeviceAdmin, Notification) চেক করার হেল্পার
- */
 public class PermissionHelper {
 
     public static boolean isAccessibilityServiceEnabled(@NonNull Context context) {
@@ -76,12 +70,18 @@ public class PermissionHelper {
     }
 
     public static boolean hasNotificationPermission(@NonNull Context context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return ContextCompat.checkSelfPermission(
-                    context, Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED;
+        String pkgName = context.getPackageName();
+        final String flat = Settings.Secure.getString(context.getContentResolver(), "enabled_notification_listeners");
+        if (!TextUtils.isEmpty(flat)) {
+            final String[] names = flat.split(":");
+            for (String name : names) {
+                final ComponentName cn = ComponentName.unflattenFromString(name);
+                if (cn != null && TextUtils.equals(pkgName, cn.getPackageName())) {
+                    return true;
+                }
+            }
         }
-        return true;
+        return false;
     }
 
     public static boolean hasAllPermissions(@NonNull Context context) {
