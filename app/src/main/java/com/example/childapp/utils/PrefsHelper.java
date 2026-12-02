@@ -62,10 +62,14 @@ public class PrefsHelper {
     }
 
     public boolean isOnboardingDone() { return prefs.getBoolean(KEY_ONBOARDING_DONE, false); }
-    public void setOnboardingDone(boolean done) { prefs.edit().putBoolean(KEY_ONBOARDING_DONE, done).apply(); }
+    public void setOnboardingDone(boolean done) { prefs.edit().putBoolean(KEY_ONBOARDING_DONE, done).commit(); }
 
     public String getDeviceId() { return prefs.getString(KEY_DEVICE_ID, ""); }
-    public void setDeviceId(String deviceId) { prefs.edit().putString(KEY_DEVICE_ID, deviceId).apply(); }
+    public void setDeviceId(String deviceId) {
+        if (!TextUtils.isEmpty(deviceId)) {
+            prefs.edit().putString(KEY_DEVICE_ID, deviceId).commit();
+        }
+    }
     public boolean isDeviceLinked() { return !TextUtils.isEmpty(getDeviceId()); }
 
     @NonNull
@@ -230,7 +234,7 @@ public class PrefsHelper {
     }
 
     public int getReelsQuotaMin() {
-        return prefs.getInt(KEY_REELS_QUOTA_MIN, 0); // ডিফল্ট 0 (প্যারেন্ট কোটা না দিলে Shorts ব্লক)
+        return prefs.getInt(KEY_REELS_QUOTA_MIN, 0);
     }
     public void setReelsQuotaMin(int minutes) {
         prefs.edit().putInt(KEY_REELS_QUOTA_MIN, minutes).apply();
