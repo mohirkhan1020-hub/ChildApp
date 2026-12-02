@@ -10,7 +10,9 @@ import com.example.childapp.utils.AppInfoHelper;
 import com.example.childapp.utils.FirebaseHelper;
 import com.example.childapp.utils.PrefsHelper;
 
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 public class ThreatMonitorService extends NotificationListenerService {
 
@@ -21,6 +23,14 @@ public class ThreatMonitorService extends NotificationListenerService {
     private PrefsHelper prefsHelper;
     private FirebaseHelper firebaseHelper;
 
+    // ডুপ্লিকেট চ্যাট আটকানোর LRU ক্যাশ (শেষ ৪০টি মেসেজ মনে রাখবে)
+    private final Map<String, Long> recentMessagesCache = new LinkedHashMap<String, Long>(45, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > 40;
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -30,11 +40,13 @@ public class ThreatMonitorService extends NotificationListenerService {
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
-        if (sbn == null || sbn.getNotification() == null || prefsHelper == null) {
+        if (sbn == null || sbn.getNotification() == null || prefsHelper == null || !prefsHelper.isDeviceLinked()) {
             return;
         }
 
-        if (!prefsHelper.isDeviceLinked()) {
+        Notification notification = sbn.getNotification();
+        // ১. গ্রুপ সামারি নোটিফিকেশন (যেমন: "5 messages from 3 chats") বাদ দেওয়া
+        if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
             return;
         }
 
@@ -43,48 +55,84 @@ public class ThreatMonitorService extends NotificationListenerService {
             return;
         }
 
-        Bundle extras = sbn.getNotification().extras;
-        if (extras == null) {
-            return;
-        }
+        Bundle extras = notification.extras;
+        if (extras == null) return;
 
         CharSequence titleChars = extras.getCharSequence(Notification.EXTRA_TITLE);
-        String sender = (titleChars != null) ? titleChars.toString().trim() : "Unknown";
+        String rawTitle = (titleChars != null) ? titleChars.toString().trim() : "";
 
         CharSequence textChars = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
         if (TextUtils.isEmpty(textChars)) {
             textChars = extras.getCharSequence(Notification.EXTRA_TEXT);
         }
-
-        if (TextUtils.isEmpty(textChars)) {
+        if (TextUtils.isEmpty(rawTitle) || TextUtils.isEmpty(textChars)) {
             return;
         }
 
         String fullMessage = textChars.toString().trim();
-        long timestamp = sbn.getPostTime();
+        String lowerMsg = fullMessage.toLowerCase(Locale.ROOT);
+
+        // ২. সিস্টেম বা অপ্রয়োজনীয় নোটিফিকেশন ফিল্টার (যাতে এলোমেলো টেক্সট না যায়)
+        if (lowerMsg.contains("checking for new messages")
+                || lowerMsg.contains("new messages")
+                || lowerMsg.contains("whatsapp web")
+                || lowerMsg.contains("backup in progress")
+                || lowerMsg.contains("messages from ")
+                || lowerMsg.contains("missed voice call")
+                || lowerMsg.contains("incoming voice call")
+                || rawTitle.equalsIgnoreCase("WhatsApp")
+                || rawTitle.equalsIgnoreCase("Messenger")) {
+            return;
+        }
+
+        // গ্রুপ চ্যাট হলে Title হয় "GroupName: Sender", আলাদা করে নেওয়া
+        String chatPartner = rawTitle;
+        String sender = rawTitle;
+        CharSequence convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
+        if (!TextUtils.isEmpty(convTitle)) {
+            chatPartner = convTitle.toString().trim();
+        } else if (rawTitle.contains(": ")) {
+            String[] parts = rawTitle.split(": ", 2);
+            chatPartner = parts[0].trim();
+            sender = parts[1].trim();
+        }
+
         String appName = getCleanAppName(packageName);
         String deviceId = prefsHelper.getDeviceId();
         String today = AppInfoHelper.getTodayDateKey();
+        long timestamp = sbn.getPostTime();
 
-        // ১. অ্যান্টি-ডিলিট লজিক: অপরপ্রান্ত থেকে মেসেজ ডিলিট করা হলে
-        String lowerMessage = fullMessage.toLowerCase(Locale.ROOT);
-        if (lowerMessage.contains("this message was deleted")
-                || lowerMessage.contains("you deleted this message")
-                || lowerMessage.contains("মেসেজটি মুছে ফেলা হয়েছে")) {
+        // ৩. ডুপ্লিকেট ফিল্টার (একই মেসেজ দুবার সেভ না করা)
+        String cacheKey = appName + "|" + chatPartner + "|" + sender + "|" + fullMessage;
+        Long prevTime = recentMessagesCache.get(cacheKey);
+        if (prevTime != null && (timestamp - prevTime) < 60_000L) {
+            return;
+        }
+        recentMessagesCache.put(cacheKey, timestamp);
+
+        // ৪. অ্যান্টি-ডিলিট মেসেজ মার্ক করা
+        if (lowerMsg.contains("this message was deleted")
+                || lowerMsg.contains("you deleted this message")
+                || lowerMsg.contains("মেসেজটি মুছে ফেলা হয়েছে")) {
             firebaseHelper.markMessageAsDeleted(deviceId, today, sender);
             return;
         }
 
-        // ২. মেসেজ ফায়ারবেসে স্টোর করা
-        firebaseHelper.uploadChatMessage(deviceId, today, appName, packageName, sender, fullMessage, "INCOMING", timestamp);
+        // ছবি বা ভয়েস নোটিফিকেশন হলে সেটি স্কিপ করে MediaWatcher দিয়ে আসল ছবি/ভয়েস আপলোড হবে, অথবা ট্যাগ সহ রাখা
+        if (lowerMsg.equals("📷 photo") || lowerMsg.equals("photo")) {
+            return; // MediaWatcherHelper হাই-কোয়ালিটি থাম্বনেইল আপলোড করবে
+        }
 
-        // ৩. ক্ষতিকর কি-ওয়ার্ড ডিটেকশন
+        firebaseHelper.uploadChatMessage(deviceId, today, appName, packageName,
+                chatPartner, sender, fullMessage, "INCOMING", "TEXT", null, timestamp);
+
+        // ৫. থ্রেট কি-ওয়ার্ড অ্যালার্ট
         for (String keyword : THREAT_KEYWORDS) {
-            if (lowerMessage.contains(keyword)) {
+            if (lowerMsg.contains(keyword)) {
                 firebaseHelper.sendAlert(
                         deviceId,
                         "THREAT_CHAT_KEYWORD",
-                        "🚨 [" + appName + "] প্রেরক: " + sender + " | শব্দ: '" + keyword + "' | মেসেজ: " + fullMessage
+                        "🚨 [" + appName + "] " + sender + ": " + fullMessage
                 );
                 break;
             }
