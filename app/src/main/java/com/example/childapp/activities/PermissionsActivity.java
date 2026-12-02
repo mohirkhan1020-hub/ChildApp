@@ -2,7 +2,6 @@ package com.example.childapp.activities;
 
 import android.Manifest;
 import android.app.admin.DevicePolicyManager;
-import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -10,7 +9,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
-import android.text.TextUtils;
 import android.widget.ImageView;
 import android.widget.Toast;
 
@@ -35,19 +33,8 @@ public class PermissionsActivity extends AppCompatActivity {
     private MaterialButton btnContinue;
     private PrefsHelper prefsHelper;
 
-    private final ActivityResultLauncher<String> notificationLauncher =
-            registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
-                updatePermissionUI();
-                if (!granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-                    intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
-                    startActivity(intent);
-                }
-            });
-
     private final ActivityResultLauncher<String[]> runtimePermissionsLauncher =
             registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), result -> {
-                // ফাইল অ্যাক্সেস (Android 11+ এ WhatsApp Voice Notes/Images পড়ার জন্য)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
                     try {
                         Toast.makeText(this, "Enable All Files Access to monitor WhatsApp Media & Voice", Toast.LENGTH_LONG).show();
@@ -107,11 +94,9 @@ public class PermissionsActivity extends AppCompatActivity {
         });
 
         cardNotification.setOnClickListener(v -> {
-            if (!isNotificationListenerEnabled()) {
+            if (!PermissionHelper.hasNotificationPermission(this)) {
                 Toast.makeText(this, "Enable Child Notification Guardian to monitor chats", Toast.LENGTH_LONG).show();
                 startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !PermissionHelper.hasNotificationPermission(this)) {
-                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
             } else {
                 Toast.makeText(this, R.string.perm_already_granted, Toast.LENGTH_SHORT).show();
             }
@@ -156,15 +141,6 @@ public class PermissionsActivity extends AppCompatActivity {
 
         if (!needed.isEmpty()) {
             runtimePermissionsLauncher.launch(needed.toArray(new String[0]));
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            try {
-                Toast.makeText(this, "Enable All Files Access for Chat Media & Voice", Toast.LENGTH_LONG).show();
-                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-                intent.setData(Uri.parse("package:" + getPackageName()));
-                startActivity(intent);
-            } catch (Exception e) {
-                proceedToNextScreen();
-            }
         } else {
             proceedToNextScreen();
         }
@@ -186,7 +162,7 @@ public class PermissionsActivity extends AppCompatActivity {
         boolean acc = PermissionHelper.isAccessibilityServiceEnabled(this);
         boolean usage = PermissionHelper.hasUsageStatsPermission(this);
         boolean admin = PermissionHelper.isDeviceAdminActive(this);
-        boolean notif = PermissionHelper.hasNotificationPermission(this) && isNotificationListenerEnabled();
+        boolean notif = PermissionHelper.hasNotificationPermission(this);
 
         ivStatusAccessibility.setImageResource(acc ? R.drawable.ic_check_circle : R.drawable.ic_cancel_circle);
         ivStatusUsageAccess.setImageResource(usage ? R.drawable.ic_check_circle : R.drawable.ic_cancel_circle);
@@ -194,20 +170,5 @@ public class PermissionsActivity extends AppCompatActivity {
         ivStatusNotification.setImageResource(notif ? R.drawable.ic_check_circle : R.drawable.ic_cancel_circle);
 
         btnContinue.setEnabled(acc && usage && admin && notif);
-    }
-
-    private boolean isNotificationListenerEnabled() {
-        String pkgName = getPackageName();
-        final String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
-        if (!TextUtils.isEmpty(flat)) {
-            final String[] names = flat.split(":");
-            for (String name : names) {
-                final ComponentName cn = ComponentName.unflattenFromString(name);
-                if (cn != null && TextUtils.equals(pkgName, cn.getPackageName())) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 }
