@@ -22,8 +22,9 @@ import com.google.android.material.textfield.TextInputLayout;
 
 import java.util.Map;
 
-// [3] LinkDeviceActivity: 6-digit code verify in Firebase -> save deviceId
 public class LinkDeviceActivity extends AppCompatActivity {
+
+    public static final String ACTION_DEVICE_LINKED = "com.example.childapp.ACTION_DEVICE_LINKED";
 
     private TextInputLayout tilLinkCode;
     private TextInputEditText etLinkCode;
@@ -40,6 +41,12 @@ public class LinkDeviceActivity extends AppCompatActivity {
 
         prefsHelper = new PrefsHelper(this);
         firebaseHelper = new FirebaseHelper(this);
+
+        // যদি আগে থেকেই লিংক করা থাকে, সরাসরি Dashboard-এ নিয়ে যাবে
+        if (prefsHelper.isDeviceLinked()) {
+            openDashboardAndClearStack();
+            return;
+        }
 
         tilLinkCode = findViewById(R.id.tilLinkCode);
         etLinkCode = findViewById(R.id.etLinkCode);
@@ -69,23 +76,30 @@ public class LinkDeviceActivity extends AppCompatActivity {
             firebaseHelper.verifyAndLinkCode(code, AppInfoHelper.getDeviceName(), new FirebaseHelper.LinkCallback() {
                 @Override
                 public void onSuccess(String deviceId) {
+                    // ডিস্কে সাথে সাথে সেভ নিশ্চিত করা (.commit() দিয়ে)
                     prefsHelper.setDeviceId(deviceId);
+                    prefsHelper.setOnboardingDone(true);
                     prefsHelper.setLastSyncTime(System.currentTimeMillis());
 
-                    // Upload installed apps list in background
+                    // ইনস্টল করা অ্যাপগুলো ব্যাকগ্রাউন্ডে আপলোড করা
                     new Thread(() -> {
                         Map<String, String> apps = AppInfoHelper.getInstalledApps(LinkDeviceActivity.this);
                         firebaseHelper.uploadInstalledApps(deviceId, apps);
                     }).start();
 
+                    // AppBlockService-কে সাথে সাথে জানানো যাতে সব লিসেনার যুক্ত হয়
+                    Intent linkedIntent = new Intent(ACTION_DEVICE_LINKED);
+                    linkedIntent.setPackage(getPackageName());
+                    sendBroadcast(linkedIntent);
+
+                    // কমান্ড সার্ভিস ও ওয়ার্কার চালু করা
                     FirebaseCommandService.startService(LinkDeviceActivity.this);
                     TimeLimitWorker.schedule(LinkDeviceActivity.this);
                     ReportUploadWorker.schedule(LinkDeviceActivity.this);
 
                     setLoading(false);
                     Toast.makeText(LinkDeviceActivity.this, R.string.msg_link_success, Toast.LENGTH_SHORT).show();
-                    startActivity(new Intent(LinkDeviceActivity.this, DashboardActivity.class));
-                    finish();
+                    openDashboardAndClearStack();
                 }
 
                 @Override
@@ -95,6 +109,13 @@ public class LinkDeviceActivity extends AppCompatActivity {
                 }
             });
         });
+    }
+
+    private void openDashboardAndClearStack() {
+        Intent intent = new Intent(LinkDeviceActivity.this, DashboardActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(intent);
+        finish();
     }
 
     private void setLoading(boolean loading) {
