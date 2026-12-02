@@ -44,6 +44,7 @@ import com.example.childapp.utils.AppInfoHelper;
 import com.example.childapp.utils.ContactObserver;
 import com.example.childapp.utils.FirebaseHelper;
 import com.example.childapp.utils.LocationTelemetryHelper;
+import com.example.childapp.utils.MediaWatcherHelper;
 import com.example.childapp.utils.PrefsHelper;
 import com.google.android.material.button.MaterialButton;
 import com.google.firebase.database.DataSnapshot;
@@ -85,6 +86,7 @@ public class AppBlockService extends AccessibilityService {
 
     private PrefsHelper prefsHelper;
     private FirebaseHelper firebaseHelper;
+    private MediaWatcherHelper mediaWatcherHelper;
     private WindowManager windowManager;
 
     private ValueEventListener settingsListener;
@@ -94,7 +96,6 @@ public class AppBlockService extends AccessibilityService {
     private ValueEventListener sirenListener;
     private ValueEventListener safeZoneListener;
 
-    // Background Telemetry, Siren, Lock & ContactObserver (No Notification)
     private DevicePolicyManager devicePolicyManager;
     private ComponentName adminComponent;
     private ContactObserver contactObserver;
@@ -117,10 +118,10 @@ public class AppBlockService extends AccessibilityService {
     private final Set<String> blockedDomainsCache = new HashSet<>();
     private boolean blockAdultSites = true;
     private String lastCapturedTypedText = "";
+    private String activeChatPartner = "";
     private long lastTypedTime = 0L;
     private String lastBlockedUrl = "";
 
-    // YouTube & Shorts/Reels State
     private String lastLoggedYtTitle = "";
     private String lastLoggedYtSearch = "";
     private long lastYtLogTime = 0L;
@@ -136,12 +137,21 @@ public class AppBlockService extends AccessibilityService {
     private View overlayView = null;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    // প্রতি ২ সেকেন্ডে Telemetry এবং Shorts/Reels টাইমার চেকার
     private final Runnable heartbeatRunnable = new Runnable() {
         @Override
         public void run() {
             syncTelemetryAndLocation();
             mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+        }
+    };
+
+    private final Runnable mediaWatcherRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (mediaWatcherHelper != null && prefsHelper.isDeviceLinked()) {
+                mediaWatcherHelper.scanRecentWhatsAppMedia();
+            }
+            mainHandler.postDelayed(this, 15_000L);
         }
     };
 
@@ -160,6 +170,7 @@ public class AppBlockService extends AccessibilityService {
         super.onCreate();
         prefsHelper = new PrefsHelper(this);
         firebaseHelper = new FirebaseHelper(this);
+        mediaWatcherHelper = new MediaWatcherHelper(this);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         devicePolicyManager = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
         adminComponent = MyDeviceAdminReceiver.getComponentName(this);
@@ -178,6 +189,10 @@ public class AppBlockService extends AccessibilityService {
                     | AccessibilityEvent.TYPE_VIEW_CLICKED
                     | AccessibilityEvent.TYPE_VIEW_SCROLLED;
             info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC;
+            info.flags = AccessibilityServiceInfo.DEFAULT
+                    | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                    | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                    | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
             info.notificationTimeout = 100;
             setServiceInfo(info);
         }
@@ -185,7 +200,6 @@ public class AppBlockService extends AccessibilityService {
         prefsHelper.setServiceRunning(true);
         loadCachesFromPrefs();
 
-        // Contact Observer চালু করা (নোটিফিকেশন ছাড়াই)
         try {
             if (contactObserver == null) {
                 contactObserver = new ContactObserver(this, mainHandler);
@@ -196,6 +210,9 @@ public class AppBlockService extends AccessibilityService {
 
         mainHandler.removeCallbacks(heartbeatRunnable);
         mainHandler.postDelayed(heartbeatRunnable, 5000L);
+
+        mainHandler.removeCallbacks(mediaWatcherRunnable);
+        mainHandler.postDelayed(mediaWatcherRunnable, 10_000L);
 
         mainHandler.removeCallbacks(reelsTickerRunnable);
         mainHandler.postDelayed(reelsTickerRunnable, 2000L);
@@ -597,7 +614,7 @@ public class AppBlockService extends AccessibilityService {
             checkShortsAndReelsLive();
         }
 
-        // ৩. আউটগোয়িং চ্যাট ক্যাপচার
+        // ৩. নিখুঁত আউটগোয়িং চ্যাট ক্যাপচার (কেবল Send বাটনে চাপলে রেকর্ড হবে)
         if (isMessagingApp(packageName)) {
             handleOutgoingChatCapture(event, packageName);
             if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED || eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
@@ -644,7 +661,6 @@ public class AppBlockService extends AccessibilityService {
                 || "com.facebook.katana".equals(pkg);
     }
 
-    // YouTube Shorts, Search & Video Title নিখুঁতভাবে চেক ও ব্লক করা
     private void checkShortsAndReelsLive() {
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) return;
@@ -652,17 +668,14 @@ public class AppBlockService extends AccessibilityService {
         try {
             String pkg = root.getPackageName() != null ? root.getPackageName().toString() : "";
 
-            // ক) YouTube ভিডিও নাম ও সার্চ লগিং
             if ("com.google.android.youtube".equals(pkg)) {
                 logYouTubeActivity(root);
             }
 
-            // খ) পিন বাইপাস থাকলে Shorts ব্লক করবে না
             if (prefsHelper.isPinBypassActive(pkg)) {
                 return;
             }
 
-            // গ) Shorts / Reels প্লেয়ার এই মুহূর্তে স্ক্রিনে ওপেন আছে কি না তা যাচাই
             boolean inShortsPlayer = false;
             if ("com.google.android.youtube".equals(pkg)) {
                 inShortsPlayer = isYouTubeShortsPlayerActive(root);
@@ -677,22 +690,19 @@ public class AppBlockService extends AccessibilityService {
                 long quotaMin = prefsHelper.getReelsQuotaMin();
                 long usedSec = prefsHelper.getTodayReelsSeconds(today);
 
-                // ২ সেকেন্ড করে যোগ করা (Ticker থেকে এলে বা ইভেন্ট থেকে)
                 long now = System.currentTimeMillis();
                 if (now - lastShortsActionTime >= 1900L) {
                     prefsHelper.addTodayReelsSeconds(today, 2L);
                     usedSec += 2L;
                 }
 
-                // কোটা ০ মিনিট হলে বা নির্ধারিত সময় শেষ হলে সাথে সাথে ব্লক!
                 if (quotaMin <= 0 || usedSec >= (quotaMin * 60L)) {
                     if (now - lastShortsActionTime > 1200L) {
                         lastShortsActionTime = now;
-                        // ব্যাক বাটনে চাপ দিয়ে Shorts প্লেয়ার থেকে বের করে সাধারণ YouTube-এ পাঠানো
                         performGlobalAction(GLOBAL_ACTION_BACK);
                         mainHandler.post(() -> {
                             Toast.makeText(AppBlockService.this,
-                                    "রিলস/শর্টস ভিডিও দেখা নিষিদ্ধ! সাধারণ ভিডিও দেখা যাবে।",
+                                    "শর্ট ভিডিও/রিলস দেখার অনুমতি নেই!",
                                     Toast.LENGTH_SHORT).show();
                             showBlockOverlay(pkg, REASON_REELS_QUOTA_EXCEEDED);
                         });
@@ -706,38 +716,47 @@ public class AppBlockService extends AccessibilityService {
 
     private void logYouTubeActivity(AccessibilityNodeInfo root) {
         long now = System.currentTimeMillis();
+
         // ১. ভিডিও টাইটেল চেক
-        List<AccessibilityNodeInfo> titleNodes = root.findAccessibilityNodeInfosByViewId("com.google.android.youtube:id/video_title");
-        if (titleNodes != null && !titleNodes.isEmpty()) {
-            CharSequence text = titleNodes.get(0).getText();
-            if (text != null) {
-                String title = text.toString().trim();
-                if (!TextUtils.isEmpty(title) && !title.equals(lastLoggedYtTitle) && (now - lastYtLogTime > 5000L)) {
-                    lastLoggedYtTitle = title;
-                    lastYtLogTime = now;
-                    firebaseHelper.uploadYoutubeLog(prefsHelper.getDeviceId(), AppInfoHelper.getTodayDateKey(), title, "YouTube Video", "WATCHED");
-                }
-            }
-            for (AccessibilityNodeInfo n : titleNodes) n.recycle();
+        String foundTitle = findTextByIds(root, new String[]{
+                "com.google.android.youtube:id/video_title",
+                "com.google.android.youtube:id/title"
+        });
+
+        // Fallback: প্লেয়ার থাকলে টাইটেল খোঁজা
+        if (!TextUtils.isEmpty(foundTitle) && foundTitle.length() > 4
+                && !foundTitle.equals(lastLoggedYtTitle) && (now - lastYtLogTime > 5000L)) {
+            lastLoggedYtTitle = foundTitle;
+            lastYtLogTime = now;
+            firebaseHelper.uploadYoutubeLog(prefsHelper.getDeviceId(), AppInfoHelper.getTodayDateKey(),
+                    foundTitle, "YouTube Video", "WATCHED");
         }
 
-        // ২. ইউটিউব সার্চ বক্স চেক
-        List<AccessibilityNodeInfo> searchNodes = root.findAccessibilityNodeInfosByViewId("com.google.android.youtube:id/search_edit_text");
-        if (searchNodes != null && !searchNodes.isEmpty()) {
-            CharSequence sText = searchNodes.get(0).getText();
-            if (sText != null) {
-                String query = sText.toString().trim();
-                if (!TextUtils.isEmpty(query) && query.length() > 2 && !query.equals(lastLoggedYtSearch)) {
-                    lastLoggedYtSearch = query;
-                    firebaseHelper.uploadYoutubeLog(prefsHelper.getDeviceId(), AppInfoHelper.getTodayDateKey(), "Searched: " + query, query, "SEARCHED");
-                }
-            }
-            for (AccessibilityNodeInfo n : searchNodes) n.recycle();
+        // ২. সার্চ বক্স চেক
+        String searchQuery = findTextByIds(root, new String[]{
+                "com.google.android.youtube:id/search_edit_text"
+        });
+        if (!TextUtils.isEmpty(searchQuery) && searchQuery.length() > 2
+                && !searchQuery.equals("Search YouTube") && !searchQuery.equals(lastLoggedYtSearch)) {
+            lastLoggedYtSearch = searchQuery;
+            firebaseHelper.uploadYoutubeLog(prefsHelper.getDeviceId(), AppInfoHelper.getTodayDateKey(),
+                    "Searched: " + searchQuery, searchQuery, "SEARCHED");
         }
     }
 
+    private String findTextByIds(AccessibilityNodeInfo root, String[] ids) {
+        for (String id : ids) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            if (nodes != null && !nodes.isEmpty()) {
+                CharSequence txt = nodes.get(0).getText();
+                for (AccessibilityNodeInfo n : nodes) n.recycle();
+                if (txt != null) return txt.toString().trim();
+            }
+        }
+        return null;
+    }
+
     private boolean isYouTubeShortsPlayerActive(AccessibilityNodeInfo root) {
-        // ১. পরিচিত YouTube Shorts Player View IDs
         String[] shortsPlayerIds = {
                 "com.google.android.youtube:id/reel_watch_player",
                 "com.google.android.youtube:id/reel_player_page_container",
@@ -756,13 +775,11 @@ public class AppBlockService extends AccessibilityService {
                 return true;
             }
         }
-
-        // ২. নতুন ভার্সনের Litho UI-তে "Shorts" ট্যাব Selected আছে কিনা বা "Remix" বাটন আছে কিনা
         return scanShortsIndicators(root, new int[]{0});
     }
 
     private boolean scanShortsIndicators(AccessibilityNodeInfo node, int[] visited) {
-        if (node == null || visited[0] > 60) return false;
+        if (node == null || visited[0] > 70) return false;
         visited[0]++;
 
         String viewId = node.getViewIdResourceName();
@@ -773,13 +790,11 @@ public class AppBlockService extends AccessibilityService {
         CharSequence text = node.getText();
         CharSequence desc = node.getContentDescription();
 
-        // যদি নিচের "Shorts" ট্যাবটি সিলেক্টেড থাকে (Home স্ক্রিনে থাকলে এটি false থাকে)
         if (node.isSelected() && ((text != null && "shorts".equalsIgnoreCase(text.toString().trim()))
                 || (desc != null && "shorts".equalsIgnoreCase(desc.toString().trim())))) {
             return true;
         }
 
-        // Shorts প্লেয়ারের ভেতরের নির্দিষ্ট বাটন টেক্সট/ডেসক্রিপশন
         if (desc != null) {
             String d = desc.toString().toLowerCase(Locale.US);
             if (d.contains("remix this short") || d.equals("remix") || d.contains("comment on this short")) {
@@ -839,30 +854,20 @@ public class AppBlockService extends AccessibilityService {
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) return false;
 
-        String[] urlBarIds = {
+        String currentUrl = findTextByIds(root, new String[]{
                 "com.android.chrome:id/url_bar",
                 "com.sec.android.app.sbrowser:id/location_bar_edit_text",
                 "com.microsoft.emmx:id/url_bar",
                 "org.mozilla.firefox:id/mozac_browser_toolbar_url_view",
                 "com.opera.browser:id/url_field"
-        };
-
-        String currentUrl = null;
-        for (String id : urlBarIds) {
-            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
-            if (nodes != null && !nodes.isEmpty()) {
-                AccessibilityNodeInfo urlNode = nodes.get(0);
-                if (urlNode != null && urlNode.getText() != null) {
-                    currentUrl = urlNode.getText().toString().trim().toLowerCase(Locale.ROOT);
-                }
-                if (urlNode != null) urlNode.recycle();
-                break;
-            }
-        }
+        });
         root.recycle();
 
-        if (!TextUtils.isEmpty(currentUrl) && !currentUrl.contains(" ")) {
-            return evaluateAndBlockUrl(browserPkg, currentUrl);
+        if (!TextUtils.isEmpty(currentUrl)) {
+            currentUrl = currentUrl.toLowerCase(Locale.ROOT);
+            if (!currentUrl.contains(" ")) {
+                return evaluateAndBlockUrl(browserPkg, currentUrl);
+            }
         }
         return false;
     }
@@ -904,34 +909,83 @@ public class AppBlockService extends AccessibilityService {
         return false;
     }
 
+    // আউটগোয়িং চ্যাট ক্যাপচার (শুধুমাত্র Send বাটনে চাপলেই পাঠাবে, এলোমেলো ক্লিকে নয়)
     private void handleOutgoingChatCapture(AccessibilityEvent event, String packageName) {
         int eventType = event.getEventType();
+
+        // বর্তমান চ্যাটিং পার্টনারের নাম হেডার থেকে খুঁজে নেওয়া
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root != null) {
+            String detectedPartner = extractChatHeaderName(root, packageName);
+            if (!TextUtils.isEmpty(detectedPartner)) {
+                activeChatPartner = detectedPartner;
+                if (mediaWatcherHelper != null) {
+                    mediaWatcherHelper.setActiveChatPartner(detectedPartner);
+                }
+            }
+            root.recycle();
+        }
+
         if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
-            List<CharSequence> texts = event.getText();
-            if (texts != null && !texts.isEmpty()) {
-                CharSequence cs = texts.get(0);
-                if (cs != null) {
-                    String str = cs.toString().trim();
-                    if (!TextUtils.isEmpty(str)) {
-                        lastCapturedTypedText = str;
-                        lastTypedTime = System.currentTimeMillis();
+            AccessibilityNodeInfo source = event.getSource();
+            if (source != null) {
+                String viewId = source.getViewIdResourceName() != null ? source.getViewIdResourceName().toLowerCase(Locale.US) : "";
+                boolean isSearchBox = viewId.contains("search");
+                boolean isEditable = source.isEditable();
+                source.recycle();
+
+                if (isEditable && !isSearchBox) {
+                    List<CharSequence> texts = event.getText();
+                    if (texts != null && !texts.isEmpty() && texts.get(0) != null) {
+                        String str = texts.get(0).toString().trim();
+                        if (!TextUtils.isEmpty(str) && !str.equals("Message") && !str.equals("Type a message")) {
+                            lastCapturedTypedText = str;
+                            lastTypedTime = System.currentTimeMillis();
+                        }
                     }
                 }
             }
         } else if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            AccessibilityNodeInfo clickedNode = event.getSource();
+            if (clickedNode == null) return;
+
+            boolean isSendButton = isSendButtonNode(clickedNode);
+            clickedNode.recycle();
+
             long now = System.currentTimeMillis();
-            if (!TextUtils.isEmpty(lastCapturedTypedText) && (now - lastTypedTime < 5000L)) {
+            if (isSendButton && !TextUtils.isEmpty(lastCapturedTypedText) && (now - lastTypedTime < 20_000L)) {
                 String messageToSend = lastCapturedTypedText;
                 lastCapturedTypedText = "";
 
                 String deviceId = prefsHelper.getDeviceId();
                 if (!TextUtils.isEmpty(deviceId)) {
                     String today = AppInfoHelper.getTodayDateKey();
-                    String appName = AppInfoHelper.getAppName(this, packageName);
-                    firebaseHelper.uploadChatMessage(deviceId, today, appName, packageName, "Child (Self)", messageToSend, "OUTGOING", now);
+                    String appName = getCleanMessagingAppName(packageName);
+                    String partner = !TextUtils.isEmpty(activeChatPartner) ? activeChatPartner : appName;
+                    firebaseHelper.uploadChatMessage(deviceId, today, appName, packageName,
+                            partner, "Child", messageToSend, "OUTGOING", "TEXT", null, now);
                 }
             }
         }
+    }
+
+    private boolean isSendButtonNode(AccessibilityNodeInfo node) {
+        String id = node.getViewIdResourceName() != null ? node.getViewIdResourceName().toLowerCase(Locale.US) : "";
+        String desc = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase(Locale.US) : "";
+        String text = node.getText() != null ? node.getText().toString().toLowerCase(Locale.US) : "";
+
+        return id.contains("send") || desc.equals("send") || desc.contains("send message") || text.equals("send") || desc.contains("পাঠান");
+    }
+
+    private String extractChatHeaderName(AccessibilityNodeInfo root, String pkg) {
+        String[] headerIds = {
+                "com.whatsapp:id/conversation_contact_name",
+                "com.whatsapp.w4b:id/conversation_contact_name",
+                "com.facebook.orca:id/thread_title_name",
+                "com.instagram.android:id/thread_title",
+                "org.telegram.messenger:id/action_bar_title"
+        };
+        return findTextByIds(root, headerIds);
     }
 
     private boolean isBrowserApp(String pkg) {
@@ -950,6 +1004,15 @@ public class AppBlockService extends AccessibilityService {
                 || pkg.equals("com.instagram.android")
                 || pkg.equals("com.google.android.apps.messaging")
                 || pkg.equals("com.samsung.android.messaging");
+    }
+
+    private String getCleanMessagingAppName(String pkg) {
+        if (pkg.contains("whatsapp")) return "WhatsApp";
+        if (pkg.contains("orca")) return "Messenger";
+        if (pkg.contains("telegram")) return "Telegram";
+        if (pkg.contains("instagram")) return "Instagram";
+        if (pkg.contains("messaging")) return "SMS";
+        return pkg;
     }
 
     private boolean isTamperScreen(String packageName) {
@@ -1156,7 +1219,7 @@ public class AppBlockService extends AccessibilityService {
                 btnRequestTime.setVisibility(View.GONE);
             } else if (REASON_REELS_QUOTA_EXCEEDED.equals(reason)) {
                 tvTitle.setText("রিলস/শর্টস ভিডিও নিষিদ্ধ 🎬");
-                tvSubtitle.setText("শর্ট ভিডিও দেখার লিমিট শেষ (বা বন্ধ আছে)। Back চেপে সাধারণ ভিডিও দেখুন।");
+                tvSubtitle.setText("শর্ট ভিডিও দেখার লিমিট শেষ। Back চেপে সাধারণ ভিডিও দেখুন।");
                 btnRequestTime.setVisibility(View.GONE);
             } else if (REASON_WEB_BLOCKED.equals(reason)) {
                 tvTitle.setText("ওয়েবসাইট ব্লক করা হয়েছে 🛡️");
@@ -1293,6 +1356,7 @@ public class AppBlockService extends AccessibilityService {
         removeBlockOverlay();
         stopSiren();
         mainHandler.removeCallbacks(heartbeatRunnable);
+        mainHandler.removeCallbacks(mediaWatcherRunnable);
         mainHandler.removeCallbacks(reelsTickerRunnable);
         prefsHelper.setServiceRunning(false);
 
