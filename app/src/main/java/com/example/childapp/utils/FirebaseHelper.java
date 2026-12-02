@@ -235,7 +235,6 @@ public class FirebaseHelper {
         rootRef.child("requests").child(deviceId).child(requestId).child("status").setValue("CONSUMED");
     }
 
-    // অটো-ব্লক অ্যাপ মেথড (InstallReceiver ও পলিসির জন্য)
     public void autoAddBlockedApp(@NonNull String deviceId, @NonNull String packageName) {
         DatabaseReference blockedRef = rootRef.child("settings").child(deviceId).child("blockedApps");
         blockedRef.addListenerForSingleValueEvent(new ValueEventListener() {
@@ -267,12 +266,14 @@ public class FirebaseHelper {
         sendAlert(deviceId, eventType, details);
     }
 
-    // ==================== CHAT & WEB LOGGING ====================
+    // ==================== CONVERSATION CHAT & MEDIA LOGGING ====================
 
     public void uploadChatMessage(@NonNull String deviceId, @NonNull String date,
                                   @NonNull String appName, @NonNull String pkg,
-                                  @NonNull String sender, @NonNull String message,
-                                  @NonNull String direction, long timestamp) {
+                                  @NonNull String chatPartner, @NonNull String sender,
+                                  @NonNull String message, @NonNull String direction,
+                                  @NonNull String mediaType, @Nullable String mediaData,
+                                  long timestamp) {
         if (TextUtils.isEmpty(deviceId)) return;
         DatabaseReference chatRef = rootRef.child("devices").child(deviceId)
                 .child("chats").child(date).push();
@@ -280,9 +281,14 @@ public class FirebaseHelper {
         Map<String, Object> map = new HashMap<>();
         map.put("app", appName);
         map.put("package", sanitizePackageKey(pkg));
+        map.put("chatPartner", TextUtils.isEmpty(chatPartner) ? sender : chatPartner);
         map.put("sender", sender);
         map.put("message", message);
         map.put("direction", direction);
+        map.put("mediaType", mediaType); // "TEXT", "IMAGE", "VOICE"
+        if (!TextUtils.isEmpty(mediaData)) {
+            map.put("mediaData", mediaData);
+        }
         map.put("wasDeleted", false);
         map.put("timestamp", timestamp);
 
@@ -320,9 +326,6 @@ public class FirebaseHelper {
         webRef.setValue(map);
     }
 
-    // ==================== NEW 7 FEATURES UPLOADS ====================
-
-    // ১. YouTube ভিডিও ও সার্চ হিস্ট্রি আপলোড
     public void uploadYoutubeLog(@NonNull String deviceId, @NonNull String date,
                                  @NonNull String title, @NonNull String channelOrQuery,
                                  @NonNull String eventType) {
@@ -333,13 +336,12 @@ public class FirebaseHelper {
         Map<String, Object> map = new HashMap<>();
         map.put("title", title);
         map.put("channelOrQuery", channelOrQuery);
-        map.put("type", eventType); // "WATCHED" অথবা "SEARCHED"
+        map.put("type", eventType);
         map.put("timestamp", ServerValue.TIMESTAMP);
 
         ytRef.setValue(map);
     }
 
-    // ২. কল হিস্ট্রি ও ডিউরেশন আপলোড
     public void uploadCallLog(@NonNull String deviceId, @NonNull String date,
                               @NonNull String number, @NonNull String name,
                               @NonNull String callType, long durationSeconds, long timestamp) {
@@ -350,14 +352,13 @@ public class FirebaseHelper {
         Map<String, Object> map = new HashMap<>();
         map.put("number", number);
         map.put("name", name);
-        map.put("type", callType); // "INCOMING", "OUTGOING", "MISSED", "BLOCKED"
+        map.put("type", callType);
         map.put("durationSeconds", durationSeconds);
         map.put("timestamp", timestamp);
 
         callRef.setValue(map);
     }
 
-    // ৩. নতুন অ্যাপ ইনস্টল এপ্রুভাল রিকোয়েস্ট
     public void requestNewAppApproval(@NonNull String deviceId, @NonNull String packageName, @NonNull String appName) {
         if (TextUtils.isEmpty(deviceId)) return;
         DatabaseReference reqRef = rootRef.child("requests").child(deviceId)
@@ -366,14 +367,13 @@ public class FirebaseHelper {
         Map<String, Object> map = new HashMap<>();
         map.put("packageName", packageName);
         map.put("appName", appName);
-        map.put("status", "PENDING"); // PENDING, APPROVED, REJECTED
+        map.put("status", "PENDING");
         map.put("time", ServerValue.TIMESTAMP);
 
         reqRef.setValue(map);
         sendAlert(deviceId, "NEW_APP_INSTALL_REQUEST", "নতুন অ্যাপ অনুমোদনের অনুরোধ: " + appName);
     }
 
-    // ৪. নতুন কন্টাক্ট সেভ অ্যালার্ট
     public void sendNewContactAlert(@NonNull String deviceId, @NonNull String contactName, @NonNull String phoneNumber) {
         if (TextUtils.isEmpty(deviceId)) return;
         sendAlert(deviceId, "NEW_CONTACT_ADDED",
