@@ -45,7 +45,7 @@ import com.google.firebase.database.ValueEventListener;
 public class FirebaseCommandService extends Service {
 
     private static final String TAG = "FirebaseCommandService";
-    private static final String CHANNEL_ID = "child_protection_channel";
+    private static final String CHANNEL_ID = "child_protection_silent_channel";
     private static final int NOTIFICATION_ID = 1001;
     private static final long HEARTBEAT_INTERVAL_MS = 2 * 60 * 1000L;
 
@@ -93,7 +93,6 @@ public class FirebaseCommandService extends Service {
         createNotificationChannel();
         startAsForeground();
 
-        // কন্টাক্ট সেভ ডিটেকশন ওয়াচডগ রেজিস্টার
         try {
             contactObserver = new ContactObserver(this, handler);
             getContentResolver().registerContentObserver(
@@ -280,7 +279,8 @@ public class FirebaseCommandService extends Service {
                 .setContentText(getString(R.string.foreground_service_text))
                 .setSmallIcon(R.drawable.ic_shield_lock)
                 .setOngoing(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
                 .setContentIntent(pendingIntent)
                 .build();
 
@@ -292,9 +292,9 @@ public class FirebaseCommandService extends Service {
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, getString(R.string.notification_channel_name), NotificationManager.IMPORTANCE_LOW);
-            channel.setDescription(getString(R.string.notification_channel_desc));
+                    CHANNEL_ID, "System Sync", NotificationManager.IMPORTANCE_MIN);
             channel.setShowBadge(false);
+            channel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
             NotificationManager manager = getSystemService(NotificationManager.class);
             if (manager != null) manager.createNotificationChannel(channel);
         }
@@ -312,9 +312,7 @@ public class FirebaseCommandService extends Service {
         handler.removeCallbacks(heartbeatRunnable);
 
         if (contactObserver != null) {
-            try {
-                getContentResolver().unregisterContentObserver(contactObserver);
-            } catch (Exception ignored) {}
+            try { getContentResolver().unregisterContentObserver(contactObserver); } catch (Exception ignored) {}
         }
 
         if (prefsHelper != null && prefsHelper.isDeviceLinked()) {
